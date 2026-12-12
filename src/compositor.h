@@ -56,6 +56,7 @@ typedef struct {
 
     /* Background rendered flag -- skip gradient after first frame */
     int bg_rendered;
+    int disable_software_blur; /* set at startup; keep tint and panel cache */
 
     /* Wallpaper (optional) */
     wallpaper_t wallpaper;

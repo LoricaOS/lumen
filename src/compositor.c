@@ -146,6 +146,8 @@ comp_init(compositor_t *c, uint32_t *fb, uint32_t *backbuf,
     c->cursor_x = w / 2;
     c->cursor_y = h / 2;
     c->full_redraw = 1;
+    const char *no_blur = getenv("LUMEN_NO_SOFTWARE_BLUR");
+    c->disable_software_blur = no_blur && strcmp(no_blur, "1") == 0;
 }
 
 /* ---- Open animation ---- */
@@ -716,7 +718,7 @@ tl_cluster_hover(glyph_window_t *win, int mx, int my)
 }
 
 static void
-blit_window_to_back(surface_t *back, glyph_window_t *win, int mode)
+blit_window_to_back(surface_t *back, glyph_window_t *win, int mode, int no_blur)
 {
     /* Source pixels: a chromeless proxy window points blit_src at its
      * client's shared memfd buffer (no second copy); everyone else uses
@@ -764,7 +766,7 @@ blit_window_to_back(surface_t *back, glyph_window_t *win, int mode)
         int has_clear = panel_clear_save(back, win, src);
 
         if (!(mode == BLIT_FROST && panel_try_stamp(back, win))) {
-            if (mode == BLIT_FROST)
+            if (mode == BLIT_FROST && !no_blur)
                 draw_box_blur(back, win->x, win->y, tw, th, 10);
             draw_blend_rect(back, win->x, win->y, tw, th, C_TERM_BG, 190);
             if (mode == BLIT_FROST)
@@ -803,7 +805,7 @@ blit_window_to_back(surface_t *back, glyph_window_t *win, int mode)
          * fast-frost during a drag recomputes without the blur, as before). */
         if (!(mode == BLIT_FROST && panel_try_stamp(back, win))) {
             /* 1. Blur the entire window footprint (skip during fast frost) */
-            if (mode == BLIT_FROST)
+            if (mode == BLIT_FROST && !no_blur)
                 draw_box_blur(back, win->x, win->y, total_w, total_h, 10);
 
             /* 2. Titlebar tint. Normally a dark frosted glass; danger-red and
@@ -1046,7 +1048,7 @@ comp_composite(compositor_t *c)
                 continue;
             glyph_window_mark_all_dirty(win);
             glyph_window_render(win);
-            blit_window_to_back(&c->back, win, 0);
+            blit_window_to_back(&c->back, win, 0, c->disable_software_blur);
         }
 
         /* Desktop selection box */
@@ -1160,7 +1162,7 @@ comp_composite(compositor_t *c)
             int mode = BLIT_FROST;
             if (c->dragging)
                 mode = (win == c->drag_win) ? BLIT_OPAQUE : BLIT_FAST_FROST;
-            blit_window_to_back(&c->back, win, mode);
+            blit_window_to_back(&c->back, win, mode, c->disable_software_blur);
         }
     }
 
