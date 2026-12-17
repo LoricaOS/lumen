@@ -1,462 +1,426 @@
-# lumen architecture
-
-This document describes the internals of the lumen compositor: the event loop,
-the compositing pipeline, the client/server window protocol, input and cursor
-handling, the embedded dropdown terminal, and the About window. It is grounded
-in the source under `src/`; file and function references are given inline.
-
-lumen is a single process, single-threaded, and poll-driven. There are no
-worker threads in the compositor itself — concurrency comes from separate client
-processes, the kernel's PTYs, and the `AF_UNIX` socket. Everything below happens
-in one loop.
-
----
-
-## 1. Startup (`main`, `src/main.c`)
-
-`main()` runs a fixed sequence before entering the event loop:
-
-1. **Nesting guard.** If `LUMEN_RUNNING` is already set in the environment,
-   lumen refuses to start (a descendant re-exec — e.g. typing `lumen` in a
-   lumen terminal — would otherwise map the framebuffer twice). It sets
-   `LUMEN_RUNNING=1` before spawning any child.
-2. **Framebuffer.** `syscall(513, &fb_info)` (`sys_fb_map`) maps the linear
-   framebuffer and returns `{addr, width, height, pitch, bpp}`. lumen derives a
-   pixel pitch (`pitch / (bpp/8)`) and allocates a heap **backbuffer** of
-   `pitch_px * height * 4` bytes.
-3. **Fonts.** `font_init()` (glyph) loads the bundled `Inter` and
-   `JetBrains Mono` TTFs.
-4. **Input.** `stdin` is switched to raw, non-canonical mode (`ECHO`, `ICANON`,
-   `ISIG` cleared; `VMIN=0`, `VTIME=0` for non-blocking reads) and restored at
-   exit via `atexit`. Job-control signals (`SIGTTIN`/`SIGTTOU`) are ignored so
-   the compositor always owns the keyboard. `/dev/mouse` is opened non-blocking.
-   `SIGUSR2` clears the `s_input_frozen` flag (used by the lock screen).
-5. **Compositor + cursor.** `comp_init` zeroes the compositor, wires up the
-   framebuffer and backbuffer surfaces, and centers the cursor. `cursor_init`
-   builds the cursor sprite.
-6. **Server.** `lumen_server_init()` creates `/run/lumen.sock`.
-7. **Desktop.** The wallpaper (`/usr/share/wallpaper.raw`) and centered logo
-   (`/usr/share/logo.raw`) are loaded if present. Desktop and overlay draw
-   callbacks are registered (`desktop_draw_cb` draws the top bar;
-   `overlay_draw_cb` draws the context menu).
-8. **Boot crossfade.** lumen snapshots the current framebuffer (Bastion's login
-   form) into an `mmap` buffer, composites the desktop into the backbuffer
-   *without* writing the real framebuffer (by temporarily pointing the
-   compositor's `fb.buf` at the backbuffer), then crossfades the saved frame
-   into the composited desktop over ~250 ms (15 steps × 17 ms). This is the
-   smooth login→desktop transition. It then prints `[LUMEN] ready` to stderr,
-   the signal the boot/test harness waits for.
-9. **Initial windows.** The dropdown terminal is created hidden; the About
-   window is shown once (it carries the v1 software disclaimer).
-
-The `mmap`/`munmap` for the one-shot snapshot buffer is deliberate: musl's
-allocator would retain a freed `malloc` region of that size, so a true
-`mmap`/`munmap` returns the ~4 MB to the OS and keeps lumen's footprint down.
-
----
-
-## 2. The event loop (`main`, `src/main.c`)
-
-One iteration, repeated forever, targeting ~60 fps (`sleep_ts` = 16 ms when
-idle):
-
-1. **Reap children.** `waitpid(-1, …, WNOHANG)` in a loop reaps exited clients.
-   lumen is the parent of every app it spawns (`sys_spawn` sets ppid), and the
-   kernel does not auto-reap on ignored `SIGCHLD`; without this each exited app
-   would linger as a zombie holding pages and a process slot (the GUI would stop
-   spawning after ~63 opens).
-2. **Service clients.** `lumen_server_tick` accepts new connections and reads
-   pending messages from existing clients.
-3. **Keyboard.** A single non-blocking `read(0, …, 1)`. If the screen is locked
-   (`s_input_frozen`), input is discarded. ESC starts escape-sequence collection
-   (see §6). Otherwise the byte goes to the focused window's `on_key` callback,
-   or, failing that, directly to its PTY (`win->tag`).
-4. **Mouse.** All pending `/dev/mouse` events are drained and their deltas
-   coalesced, then a single hit-test/dispatch is done (see §5). Top-bar
-   interactions (volume slider, "Aegis" menu) and the context menu are handled
-   here before falling through to `comp_handle_mouse`.
-5. **PTY output.** Every window carrying a PTY (`win->tag >= 0`) is read and its
-   output fed to the terminal emulator (`terminal_write`).
-6. **Clock + live prefs.** Roughly once per second, `glyph_theme_reload_prefs`
-   re-reads runtime preferences so Settings changes (clock format, timezone,
-   natural scroll, animations, theme, wallpaper, night light) apply without a
-   restart; whole-screen changes set `full_redraw`. The clock string is
-   recomputed and, if changed, the top-bar strip is marked dirty.
-7. **Composite + present.** If anything changed this frame, lumen hides the
-   cursor, calls `comp_composite`, re-shows the cursor, and issues
-   `syscall(515)` (`sys_present`). A mouse-only frame takes the fast cursor path
-   (no recomposite).
-8. **Second PTY pass.** After compositing (during which the shell got scheduler
-   time), PTYs are read again to catch output that wasn't ready on the first
-   pass, recompositing if any arrived.
-9. **Animations.** While any window is mid-open-animation, frames are forced at
-   ~60 fps; one extra composite lands the final full-chrome frame when the last
-   animation finishes.
-10. **Idle.** If nothing happened, sleep 16 ms to avoid busy-looping.
-
----
-
-## 3. Window model (`src/compositor.c`, `src/compositor.h`)
-
-The compositor holds a Z-ordered array `windows[MAX_WINDOWS]` (16 max), with the
-top of the stack at the highest index. Each entry is a glyph `glyph_window_t`.
-Relevant per-window state the compositor reads/writes includes `x`/`y`,
-`surf_w`/`surf_h`, `client_w`/`client_h`, `visible`, `presented`, `chromeless`,
-`frosted`, `focused_window`, `admin`, the open-animation fields
-(`anim`, `anim_t0_ms`), the dirty-rect (`has_dirty`, `dirty_rect`), the
-blur/panel cache fields, `blit_src` (for proxy windows), `tag` (PTY fd or −1),
-and the input callbacks (`on_key`, `on_mouse_*`, `on_render`, `on_close`).
-
-Window-management primitives:
-
-- `comp_add_window` — push, focus, and (for in-process chromed windows) start
-  the open animation. Forces `full_redraw`.
-- `comp_remove_window` — marks the window's screen footprint dirty, removes it,
-  fixes up focus/drag/DnD references, calls `glyph_window_destroy`, forces
-  `full_redraw`.
-- `comp_raise_window` — moves a window to the top of the stack.
-- `comp_window_at` — top-down hit test against visible windows.
-
-`win_screen_rect` returns a window's total footprint, inflated by `SHADOW_PAD`
-(30 px) for chromed windows so the soft drop shadow is included in damage
-tracking and never smears on move/close.
-
-### Open animation
-
-`comp_start_open_anim` begins a 150 ms scale+fade (skipped for chromeless
-windows and when animations are disabled in Settings). `comp_has_anim` reports
-whether any window is still animating and clears finished ones. During the
-animation, `draw_window_open_anim` blits the client content scaled toward its
-center with an ease-out cubic alpha ramp; chrome and frost are skipped until it
-snaps to the full window.
-
----
-
-## 4. Compositing pipeline (`comp_composite`, `src/compositor.c`)
-
-Compositing is damage-driven. There are two paths.
-
-### Full redraw
-
-Triggered by `full_redraw` (first frame, window raise/move-release, theme or
-wallpaper change, DnD release). It:
-
-1. Invalidates every frosted window's panel cache.
-2. Paints the desktop background across the whole backbuffer — either the
-   wallpaper (`memcpy` rows when it matches the resolution exactly, otherwise a
-   scaled blit) or a vertical gradient computed per-row by `desktop_bg_at`, which
-   selects among four wallpaper presets (Aegis gradient, Midnight flat, Slate,
-   Accent).
-3. Runs `on_draw_desktop` (top bar).
-4. Renders and blits every visible, presented window bottom-to-top.
-5. Draws the desktop selection box, the overlay (`on_draw_overlay`, the menu),
-   and the DnD ghost.
-6. Flips the entire backbuffer to the framebuffer (warm-tinted per-pixel if
-   Night Light is on).
-
-### Partial (dirty-rect) redraw
-
-When `full_redraw` is clear, the compositor processes the accumulated dirty
-rects individually rather than unioning them into one bounding box (which would
-needlessly repaint the span between two far-apart small rects). For each dirty
-rect it repaints the desktop background within the rect; then it re-renders any
-window whose `win_screen_rect` intersects any dirty rect; then it draws the
-overlay and DnD ghost once; finally it flips only the dirty rects to the
-framebuffer (`partial_flip`, applying the Night Light tint there if enabled).
-
-Dirty rects are accumulated by `comp_add_dirty`, which clamps to the screen and,
-on overflow past `MAX_DIRTY_RECTS` (32), unions into the last slot.
-
-### Window rendering (`blit_window_to_back`)
-
-A window is composited in one of several modes (`BLIT_FROST`, `BLIT_FAST_FROST`
-used for non-dragged windows during a drag, `BLIT_OPAQUE` for the dragged
-window):
-
-- **Chromeless frosted** (dropdown terminal, fullscreen launcher): blur + a
-  single dark tint, then a color-keyed blit of the surface so key-colored pixels
-  show the frosted desktop through.
-- **Chromed frosted** (normal app windows): the full glass treatment —
-  1. blur the window footprint,
-  2. tint the titlebar (red and near-opaque when `admin`, otherwise dark glass),
-  3. tint the client region (darker for terminals, lighter for widget windows),
-  4. draw subtle 1 px borders,
-  5. draw the centered title text,
-  6. draw the three traffic-light circles (full color when focused, grey when
-     not),
-  7. color-keyed blit of the client content,
-  8. dim the whole window slightly if unfocused,
-  9. round the four corners.
-- **Opaque chromed** (the window being dragged): a plain blit with corners still
-  rounded, frost skipped for drag smoothness.
-
-A soft drop shadow (`draw_window_shadow`) is drawn under chromed windows on
-full-quality frost passes. Its geometry is intentionally focus-independent so it
-only changes on move/open/close — the exact events that dirty the
-`SHADOW_PAD`-expanded footprint.
-
-#### Rounded corners
-
-Square compositing is made to read as rounded by `save_corner_block` /
-`round_window_corner`: the four corner blocks of the background (desktop +
-shadow) are saved before the window is composited, and afterward the pixels
-outside each corner's rounded arc are restored from those saves.
-
-#### The frosted-glass panel cache
-
-The blur+tint+border "panel" of a frosted window depends only on the backdrop
-(desktop + windows below it) plus constant tint colors. On a content-only frame
-the backdrop is unchanged, so the panel can be cached and stamped instead of
-recomputed — removing the per-frame box blur and the whole-client alpha blend,
-the two biggest per-frame costs.
-
-`comp_update_blur_validity` decides, before rendering, which frosted windows may
-reuse their cache this frame. A window's cached panel is invalidated iff (a) an
-*external* dirty rect (one added by an event handler before per-window content
-damage — clock/volume repaint, a move, a removed window, the selection box, the
-DnD ghost) overlaps its footprint, or (b) some window *below* it whose own
-content changed this frame overlaps its footprint. A window's own content damage
-never invalidates its own cache — that is the win. Windows *above* it are painted
-over it afterward and are not part of its backdrop. `panel_try_stamp` /
-`panel_capture` store the clamped footprint in a per-window buffer (origin/size
-mismatch on a move automatically counts as a miss). `n_ext` — the dirty count at
-composite entry — is the external/own boundary; on dirty-list overflow every
-panel is conservatively invalidated.
-
----
-
-## 5. Input handling
-
-### Mouse (`comp_handle_mouse`, `src/compositor.c`)
-
-The drained per-frame mouse delta is applied to the cursor position with the
-user's pointer-speed multiplier (`glyph_theme_pointer_speed`, clamped 50–400%),
-then clamped to the screen. Old and new cursor rects are added as dirty.
-
-A precedence ladder then routes the event (each step returns if it consumed the
-gesture):
-
-1. **Wheel** → the window under the cursor (proxy `on_mouse_wheel` with local
-   coords, or the dropdown terminal's position-less `on_scroll`). Natural
-   scrolling inverts the direction.
-2. **Drag-and-drop in progress** → the ghost follows the cursor; the proxy under
-   the pointer receives `DRAG_OVER`/`DRAG_LEAVE`, and on release the one under
-   the pointer receives `DROP` with the path payload.
-3. **No-button hover move** → forwarded to the proxy window under the cursor (for
-   dock/menu hover highlighting).
-4. **Desktop selection box** → updated/committed while dragging on empty desktop.
-5. **Content drag** (text selection in a client area) → `on_mouse_move` /
-   `on_mouse_up` to the window that started it.
-6. **Titlebar drag** → moves `drag_win`, marking old and new footprints dirty.
-7. **Right-button press edge** → `on_mouse_rdown` for windows that opt in.
-8. **Left-button press edge** → close-button hit test (→ `on_close` or destroy),
-   titlebar hit test (→ start drag + focus/raise), focus/raise on a body click,
-   then dispatch to the window; a press on empty desktop starts a selection box.
-
-Top-bar interactions (the volume slider drag and the "Aegis" menu toggle) and
-the context menu clicks are handled in `main.c` before `comp_handle_mouse` is
-called.
-
-### Keyboard (escape decoding, `src/main.c`)
-
-A leading ESC byte triggers immediate sequence collection using `poll` with a
-short timeout (15 ms, covering one PIT tick — USB HID bytes can arrive up to
-~10 ms apart). The compositor recognizes:
-
-- **Bare ESC** → focused window's `on_key`, or its PTY.
-- **Ctrl+Alt+T** → toggle the dropdown terminal (with focus save/restore).
-- **Ctrl+Alt+I** → launch the GUI installer; **Ctrl+Alt+R** → the run launcher;
-  **Ctrl+Alt+L** → lock the screen (freeze input and signal Bastion).
-- **Ctrl+Shift+C / Ctrl+Shift+V** (and Alt+C/Alt+V) → copy/paste against the
-  internal 8 KB clipboard and the focused terminal's selection.
-- **CSI sequences (ESC `[`)** → collected and written whole to the focused PTY;
-  for proxy windows that take single bytes, arrow keys are translated to
-  synthetic high-range codes (`0xF1`–`0xF4`).
-- **Other Alt+key combos** → forwarded as ESC+byte in one write so the client
-  sees them atomically.
-
-### Cursor (`src/cursor.c`)
-
-The cursor is a procedurally built 16×20 ARGB arrow sprite: a per-row width
-table defines the arrow shape, drawn in three passes (translucent drop shadow,
-black outline, white interior). `cursor_show` saves the framebuffer pixels under
-the sprite into `s_save[]` and alpha-blends the sprite in; `cursor_hide`
-restores the saved pixels. The compositor must bracket every framebuffer write
-with `cursor_hide()` / `cursor_show()`. Pure pointer motion uses this save-under
-to relocate the cursor without recompositing the scene.
-
----
-
-## 6. The window protocol server (`src/lumen_server.c`)
-
-### Socket and handshake
-
-`lumen_server_init` creates `/run/lumen.sock` (`AF_UNIX`, `SOCK_STREAM`),
-non-blocking, `listen` backlog 8. `lumen_server_tick` (called each loop
-iteration) polls the listen fd for new connections and each client fd for
-pending data, all with zero timeout so the compositor never blocks.
-
-On accept (`lumen_server_accept_fd`), the client must send a `lumen_hello_t`
-within 500 ms; the server checks `LUMEN_MAGIC` / `LUMEN_VERSION`, enforces the
-`LUMEN_MAX_CLIENTS` (8) limit, replies with a `lumen_hello_reply_t`, and
-allocates a `lumen_client_t`.
-
-### Per-client state
-
-```c
-lumen_client_t  { fd, windows[8], nwindows, next_id }
-proxy_window_t  { glyph_window_t *win, lumen_client_t *client,
-                  uint32_t id, int memfd, void *shared }
-```
-
-Each client may own up to `LUMEN_MAX_WINDOWS_PER_CLIENT` (8) proxy windows.
-
-### Message dispatch (`lumen_server_read`)
-
-A message is a `lumen_msg_hdr_t { op, len }` followed by a body. For every
-fixed-size opcode the server **requires `hdr.len` to equal the expected struct
-size exactly** and drops the connection on mismatch — without this a bad `len`
-would desync the stream against the wire framing. Unknown opcodes are skipped by
-draining `hdr.len` bytes (forward extensibility).
-
-Handled opcodes:
-
-| Opcode | Handler | Effect |
-|--------|---------|--------|
-| `LUMEN_OP_CREATE_WINDOW` | `handle_create_window` | Create a normal or fullscreen window. |
-| `LUMEN_OP_CREATE_PANEL` | `handle_create_panel` | Create a bottom-anchored, never-focused, chromeless panel (the dock). |
-| `LUMEN_OP_DAMAGE` | `handle_damage` | Mark dirty + present; first DAMAGE reveals the window and starts its open animation. |
-| `LUMEN_OP_DESTROY_WINDOW` | `handle_destroy_window` | Remove the window, unmap/close the memfd, free the proxy. |
-| `LUMEN_OP_SET_TITLE` | (read, no-op) | Accepted but not acted on. |
-| `LUMEN_OP_INVOKE` | `handle_invoke` | Ask the registered invoke handler to launch a named app. |
-| `LUMEN_OP_DRAG_START` | `handle_drag_start` | Begin a compositor-brokered drag (validated: op ∈ {MOVE, COPY}, non-empty path). |
-| `LUMEN_OP_SET_ADMIN` | `handle_set_admin` | Flag the window as an elevated session → red titlebar. |
-
-### Window creation and the shared buffer (`handle_create_common`)
-
-The core path for all three window styles (`WSTYLE_NORMAL`, `WSTYLE_PANEL`,
-`WSTYLE_FULLSCREEN`):
-
-1. `memfd_create` + `ftruncate` to `w*h*4`, then `mmap(PROT_READ, MAP_SHARED)` —
-   the compositor's read-only view of the client's pixel buffer.
-2. Build the `glyph_window_t`. Panels and fullscreen windows use
-   `make_chromeless_window` with `want_surface=0`: they have no chrome to draw,
-   so the compositor reads the client's shared buffer directly via `blit_src`,
-   avoiding a second full-window buffer and the alloc churn that musl could not
-   fully reuse. Normal windows use `glyph_window_create` (chrome-padded surface).
-3. Wire up the proxy callbacks (`proxy_on_render`, `proxy_on_close`,
-   `proxy_on_key`, the mouse callbacks). Panels get no `on_key` (they never take
-   keyboard focus).
-4. Position by style: normal = centered; panel = bottom-centered, 10 px margin,
-   focus restored to the window beneath; fullscreen = (0,0), framebuffer-sized.
-5. The window is created **unpresented** so its uninitialized (zero) buffer never
-   flashes; the first `DAMAGE` presents it.
-6. Reply with `lumen_window_created_t` (status, id, geometry) **plus the memfd
-   itself** passed as an `SCM_RIGHTS` ancillary message via `sendmsg`. The client
-   maps the same memfd and renders into it. On any failure an error reply
-   (`status = EIO`) is sent.
-
-### Event delivery to clients
-
-The proxy callbacks translate compositor events into protocol messages written
-back over the client socket: `proxy_on_key` → `LUMEN_EV_KEY`; the mouse
-callbacks → `LUMEN_EV_MOUSE` (down/up/move/wheel, with window-local coords
-converted to client-area coords by subtracting the border/titlebar insets);
-`proxy_on_close` → `LUMEN_EV_CLOSE_REQUEST` (so the client runs its own teardown
-rather than being killed); `lumen_proxy_notify_focus` → `LUMEN_EV_FOCUS`; and the
-DnD helpers → `LUMEN_EV_DRAG_OVER` / `_LEAVE` / `_DROP`.
-
-### Proxy rendering (`proxy_on_render`)
-
-For chromeless proxy windows, `blit_src` aliases the shared buffer and rendering
-is a no-op (the compositor reads the client's pixels directly). For chromed
-proxy windows the client's shared buffer is copied into the inset client region
-of the window's chrome-padded surface.
-
-### Drag-and-drop brokering
-
-DnD is owned by the compositor, not the clients. A source client sends
-`LUMEN_OP_DRAG_START`; `comp_dnd_start` (only if the left button is still held)
-captures the label and path, and the compositor then draws a ghost label at the
-cursor (`draw_dnd_ghost`), sends `DRAG_OVER`/`DRAG_LEAVE` to the proxy under the
-pointer, and on release delivers `DROP` with the path to the target. DnD targets
-are restricted to proxy windows (`priv` set, `tag < 0`), excluding the dropdown
-terminal. If the source window dies mid-drag the gesture is cancelled.
-
-### Hangup
-
-`lumen_server_hangup` (on EOF/error) removes all of a client's windows,
-unmaps/closes their memfds, frees the proxies and the client record, and forces a
-full redraw if anything was on screen.
-
----
-
-## 7. The dropdown terminal (`src/terminal.c`)
-
-A single quake-style dropdown terminal lives in-process. It is a thin wrapper
-over glyph's shared terminal-emulator core (`glyph_term`): the wrapper owns a
-`glyph_window_t` whose `priv` is the `glyph_term_t`, plus a PTY opened by
-`glyph_pty_open_and_spawn`. Because `main.c` may pass *any* focused window
-(including proxies, whose `priv` is a `proxy_window_t`, not a `glyph_term_t`) to
-the terminal helpers, every entry point guards via `term_of`, which returns the
-emulator only when the window is the registered dropdown.
-
-`terminal_create_dropdown` sizes the window to the screen width minus margins and
-45% of the screen height, computes the character grid from the monospace font
-metrics, allocates the emulator, creates a chromeless frosted glyph window with
-rounded bottom corners, wires key/mouse/scroll callbacks, opens the PTY, and
-spawns the shell. The window starts hidden; Ctrl+Alt+T toggles it.
-
-Output flows in via `terminal_write` (called from the main loop's PTY poll),
-which feeds bytes to `glyph_term_feed` and mirrors the shell's admin-session
-state onto `win->admin`. Selection/clipboard helpers
-(`terminal_has_selection`, `terminal_copy_selection`, `terminal_clear_selection`)
-back the global copy/paste shortcuts. `dropdown_render_content` renders the
-emulator into the window surface and paints the background color over the
-bottom-corner arcs to round them.
-
-Regular terminal windows are *not* here — they are the standalone `/bin/terminal`
-protocol client. Only the dropdown remains embedded.
-
----
-
-## 8. The About window (`src/about.c`)
-
-`about_create` builds a 400×500 frosted glyph window and installs `about_render`
-as its renderer. It loads two RGBA assets (each a `[width, height]` header
-followed by pixels): the LoricaOS logo (`/usr/share/logo.raw`) and wallpaper.
-
-`about_render` fills the client area with the frost key color and lays out,
-top to bottom: the scaled logo, the version string
-(`"Version <AEGIS_VERSION> …"`, injected at build time via `-DAEGIS_VERSION`), a
-tagline, the v1 software disclaimer (first public release, not production
-hardened — the same warning shown once at every startup), system info read from
-`/proc/meminfo` (CPU core count, total memory) and the actual display
-resolution, credits, and a bottom-pinned model attribution covering OpenAI and
-Anthropic.
-
-The CPU/memory reads from `/proc` are the concrete use of lumen's `PROC_READ`
-capability.
-
----
-
-## Appendix: syscalls and capabilities
-
-lumen uses a small set of Aegis syscalls directly:
-
-| Syscall | Number | Use |
-|---------|--------|-----|
-| `sys_fb_map` | 513 | Map the linear framebuffer (`FB` capability). |
-| `sys_present` | 515 | Present a frame (no-op on a direct framebuffer; hook for buffered paths). |
-| `sys_spawn` | 514 | Spawn a client process for a launched app (`THREAD_CREATE`). |
-| `sys_audio_volume` | 503 | Set the HDA output level from the top-bar slider. |
-| `sys_reboot` | 169 | Fallback hard reboot when signaling init fails (`POWER`). |
-
-Graceful power actions prefer signaling init (PID 1): `SIGINT` for reboot
-(ctrl-alt-del convention, so vigil tears down services and syncs first) and
-`SIGTERM` for poweroff, falling back to `sys_reboot`. Locking the screen signals
-lumen's parent (Bastion) with `SIGUSR1`.
-
-The capability set in `pkg/caps.d/lumen` — `service FB THREAD_CREATE PROC_READ
-POWER` — is exactly what these uses require, and nothing more. lumen holds no
-ambient authority beyond this declared set.
+# Lumen architecture
+
+Lumen owns input, window placement, and presentation to the framebuffer.
+Glyph owns drawing primitives, fonts, the theme, app discovery and the wire
+format. Bastion owns session startup and locking. The shell, dock and app grid
+are independent processes. No application needs to map the framebuffer.
+
+## Startup and frame loop
+
+`src/main.c` maps the framebuffer (513), creates a backbuffer with the same
+pitch, initializes Glyph and the cursor, and listens on the bound socket
+for `/run/lumen.sock` supplied by Bastion. With preset 0 it tries the
+user's selected picture first (a regular image file), then Afterglow
+(`wallpaper.png` or `dawn.png`, depending on the appearance). Preset 4
+loads `ridge.png`. If a print is missing Lumen tries the remaining
+`/usr/share/wallpaper.{png,jpg,jpeg,bmp,raw}` candidates.
+The raw file is two little-endian 32-bit dimensions followed by packed XRGB
+pixels. `comp_fit_wallpaper` scales to cover once, with a centered crop and
+bilinear interpolation. A missing image falls back to the theme gradient.
+Solid, Slate and Accent need no decoded picture. Settings and Lumen use
+`glyph_theme_gradient` for their colors. Changing the picture, preset or
+Afterglow appearance reloads and fits the image. A change to the accent, light
+mode, glass, wallpaper or night light invalidates the backdrop. Solid mode
+skips blur and releases the window's blur cache when the pane is painted.
+
+The first composite replaces Bastion's last frame directly. `[LUMEN] ready`
+means the listener started and the background is on screen, **not** that
+every panel has connected. Listener failure exits before that marker.
+The first quick-terminal shortcut creates the surface, PTY and shell.
+Hiding the terminal preserves those resources for reuse. The system menu and notification center
+open Welcome on demand. Welcome shows the early-release notice and
+only offers installation when the installer bundle is available. About uses
+the same window, including when it is minimized. The version comes from
+`/etc/lorica-version`, not the compositor package version.
+
+Each iteration reaps children, checks the failure log, polls all client
+sockets together (handling disconnects in reverse slot order),
+updates dock and shell state, processes input and PTY output, and presents
+at most once. Motion is batched, but each button transition is dispatched in order.
+`glyph_cursor_hide` and `glyph_cursor_show_from` restore and save cursor
+pixels independently of the scene. Normally the save-under comes from
+RAM, avoiding reads from video memory even while dragging. For night
+light or a cursor overlapping a presentation-only guide, use the actual
+displayed pixels. Pure motion does not need to repaint the scene.
+During animation, the loop budgets 16 ms per frame including paint time.
+It waits on input, PTY, listen and client descriptors for the time left,
+so an input need not wait through an animation sleep. The idle 250 ms
+poll cap allows periodic checks for theme changes and service failures.
+
+## Stack and input
+
+`src/compositor.c` keeps up to 16 `glyph_window_t` pointers in paint order.
+The always-on-top group is a contiguous suffix. Hit testing walks backwards
+and skips invisible and unpresented surfaces. Anchored panels never take
+keyboard focus. Closing or minimizing the active window selects the topmost
+remaining keyboard target, including a visible dropdown or launcher.
+`focus` is responsible for focus flags, proxy notifications and dock updates.
+
+`comp_place_window` centers apps inside the work area and offsets coincident
+titlebars. `comp_snap_rect` determines both the preview and resize request.
+The top reservation is Glyph's `TOPBAR_HEIGHT`; the bottom reservation is
+currently fixed for Citadel's 80 px dock, 10 px inset and 6 px gap. Clients
+opt into resizing. A drag must move more than three pixels; the initial
+floating geometry survives tiling and maximizing. A new buffer arrives
+asynchronously; the requested client area excludes the frame.
+
+The same control layout drives hover, clicks and drawing. A title control
+commits only on release over the same control on the same window. A resize
+grip takes precedence over content and previews the new client dimensions
+in the overlay. Only release requests a new buffer; a successful manual
+resize replaces the previous floating-size history. Content captures
+the mouse until release; a `DRAG_START` from the captured proxy transfers
+ownership to Lumen. It draws the label and sends `DRAG_OVER`, `DRAG_LEAVE`
+and `DROP` in client coordinates. Disconnect cancels any outstanding capture.
+
+Keyboard adjustments use the same outline and size constraints as grip
+resizing. Arrows move the whole frame or its bottom-right corner. Normal
+steps are 16 logical pixels; fine steps are one framebuffer pixel. An
+oversized legacy window can pan to reveal either edge. Moving a tile
+previews its saved floating frame, leaving both the tile and its history
+intact until Enter. The focus owns the preview: a change of focus, another
+chord, a click, a modal overlay or lock cancels it. Typing while the outline
+is visible never edits the document. Quick Terminal and chromeless clients
+cannot start a frame adjustment or a direct cycle.
+
+`src/switcher.c` uses the reverse stack plus `glyph_apps_scan`. Results
+include minimized windows. Selecting one activates its global id, not a
+client-local window number. App launches resolve bundle ids again through
+`comp_invoke`, just like dock launches. The overlay consumes keyboard and
+pointer input without taking focus from the underlying app. It rebuilds
+results after stack changes before processing input. The window-only view
+uses the same selection and includes previews of presented, framed windows.
+`comp_draw_preview` samples four points per output pixel from the client
+area of the last painted surface. It resolves glass against a neutral fill,
+never the contents of the window underneath. No new protocol, retained
+thumbnail store or screenshot files. Minimized windows can show an old
+frame until restored. App icons inferred from titles are decorative;
+activation uses the window ID and Quit still requires a verified launch.
+
+| Input | Action |
+| --- | --- |
+| Alt+Space or desktop right-click | Search apps and windows |
+| Alt+/ | Navigate the top bar without changing the focused document |
+| Alt+backtick | Open Windows or advance the selection |
+| Ctrl+W inside search | Switch between all results and Windows |
+| Arrows, Tab, Home, End, wheel, Enter, Esc | Navigate, accept or cancel search |
+| Alt+N / Alt+P | Next / previous visible framed window, in creation order |
+| Alt+G / Alt+R | Preview moving / resizing the focused window |
+| Arrows, Space, Tab, Enter, Esc in preview | Adjust, toggle fine steps, switch mode, apply, cancel |
+| Alt+1 / Alt+2 / Alt+3 | Tile left / tile right / toggle maximize |
+| Alt+0 / Alt+M | Restore a tile or center any framed window / minimize |
+| Alt+W / Alt+Q | Close the focused window / request Quit for its verified launch |
+| Ctrl+Alt+T | Toggle quick terminal |
+| Ctrl+Alt+R / Ctrl+Alt+I | Open Run / live installer |
+| Ctrl+Alt+L | Request lock from Bastion |
+| Ctrl+Alt+Q | Confirm sign-out (Cancel selected; Tab or Right, then Enter to sign out) |
+| PrintScreen | Write a BMP under `$HOME/Pictures/screenshots` |
+
+Shortcuts depend on the input driver delivering the expected escape
+sequences. In particular Alt+Tab and Ctrl+Alt+I are indistinguishable on
+the PS/2 byte stream. Search deliberately does not steal that chord.
+
+## Graphical session ownership
+
+Use matching development builds of Aegis (login scopes), Vigil, Bastion,
+Lumen and Glyph.
+Aegis remembers the UID that bound a local socket name. Each fresh Bastion
+binds `/run/lumen.sock` under the service identity **before** switching
+accounts. It passes the two pipes and this not-yet-listening socket as
+`--bastion WRITE READ DISPLAY`. Lumen requires three distinct descriptors,
+makes them close-on-exec and calls `listen` as the signed-in user. No queued
+connection survives into a new login. No wire layout changed.
+
+Lumen sends `R` after its first desktop presentation, `L` on lock, `D`
+after confirmation and the last dirty-document check, and `S` only
+after resolved direct waits. Bastion sends `U`
+only on successful unlock. Both lock entry points stop reading the
+keyboard and mouse, stop presenting frames and wait for Bastion to reply.
+An invalid reply or EOF ends the compositor instead of resuming. No
+password or window image crosses the channel. Unlock discards stale drag
+state and forces a full redraw. Loss of the resume pipe outside lock also
+ends the compositor, so restarting Bastion does not leave a competing
+display server. The bound socket excludes a second binder while active.
+
+Lumen owns confirmation for sign-out, restart and shutdown. Cancel is
+the default. Close Setup first. Participating
+clients report unsaved documents via `MODIFIED`. A sign-out, restart or
+power-off request restores one such window and requests a normal close
+instead. Resolve the prompt, then request the action again. Lumen checks
+for dirty windows again after confirmation.
+
+The matching shell and Settings send `request-restart` or `request-shutdown`
+so older compositors cannot mistake a request for a confirmed action.
+Legacy `reboot` and `poweroff` invocations also need local confirmation.
+Lumen signals Vigil exactly once (`SIGINT` or `SIGTERM`). On failure,
+dismiss Error Viewer and request the action again. On success, stop
+dispatching; Vigil owns the machine-wide shutdown and final login drain.
+This is not a signed-out desktop and does not produce `D` or `S`.
+
+Confirmed sign-out stops dispatch and closes the listener **before** disconnecting the
+panels. Otherwise their new hello could queue on the departing server
+and fail when it exits. With the listener gone, the panels instead get
+a retryable refusal. Lumen requests normal close on clean non-panel
+windows, closes the connections and Quick Terminal's PTY, and drains the child
+waiter for up to two seconds within Bastion's 2.5-second budget. Manager
+loss also disconnects clients and drains waits, without claiming normal
+sign-out. Bastion waits for Lumen. A new manual greeter
+starts only after Vigil has accounted for the old login. The panels
+remain boot services and reconnect.
+
+A wait timeout or unresolved direct terminal job prevents `S`. The
+matched PTY shell and Terminal report 124 for an incomplete wait. Only
+after `D` can Lumen exit 124 to hand off a reviewed logout to Bastion.
+This is not a clean direct wait. Even clean waits do not cover adopted
+grandchildren or a compositor that never ran its exit path. Vigil
+terminates remaining members of the kernel login scope and waits for
+zero, including adopted children, before replacing Bastion. No window,
+UID or process-group scan selects targets.
+
+Before reading a hello, the server checks `SO_PEERCRED`. Peers with the
+same UID can connect. Cross-UID clients must be UID 0 and match an exact
+`/proc/PID/exe` and parent snapshot: `/bin/lumen-shell` or `/bin/citadel-dock`
+under PID 1, or `/apps/disk-utility/disk-utility` under this Lumen after
+its in-place administrative re-exec. Missing evidence rejects the connection.
+This is an admission check, **not** a durable process-instance ID, proof
+of ancestry before adoption, or isolation between logins with the same UID.
+
+## Tracking direct launches
+
+Lumen reserves a Glyph `launch.h` attempt before spawning. Reaching
+the desktop, creating a window, drawing its first frame and reaping a
+child are separate observations. For each accepted connection we check
+the kernel's peer PID against the current unreaped child table, and
+require its executable and parent to match. A match stores the attempt,
+not a pointer into a reusable slot. Only the first `DAMAGE` on such a
+link records the first `gid`. Reconnects must qualify again. A missing
+match leaves an admitted client window-only. Use the matched development
+Aegis that refuses PID exhaustion rather than wrapping. A stored connection
+alone never suffices for a signal.
+
+The existing `waitpid` loop retires the launch even if its last connection
+has already gone. Setup retains a single attempt through in-place exec.
+Files owns its openers; Quick Terminal is not a bundle. A rejected spawn
+or a nonzero/signal wait adds one private failure, not a Vigil log entry.
+Esc dismisses the viewer; Ctrl+L clears the app history only. No automatic
+relaunch. Only a successful local force request followed by the matching
+signal wait on that same attempt suppresses an abnormal exit event.
+
+## Window close and app quit
+
+Alt+W uses the title-bar close callback. Alt+Q is **local input**, not
+an `INVOKE` command. Recheck the pending launch, peer credentials,
+parent, executable, live leader and UID. Restore one modified window of
+that attempt for review, including a minimized one. Do not close any
+other window until the user resolves review and requests Quit again.
+Otherwise send ordinary v2 close requests to that attempt's windows.
+Do not infer the launch from its title, bundle ID, socket slot or PID.
+
+Only a fully delivered Quit to one connection can start the five-second
+monotonic timer. Silence means *no observed reply to Quit*, not proof
+of a hung process. Never count a save decision, a hidden idle window
+or time spent locked. Any client traffic, hangup, reconnect, wait, lock,
+focus change or opening Overview invalidates the watch. A slow client
+can withdraw even a selected prompt. On confirmation re-check the exact
+attempt, PID, focused desktop window and live peer after processing
+replies and waits. No timeout or IPC message sends a signal.
+
+Only the event loop can reap that direct child. A confirmed action sends
+one SIGKILL to that positive PID; neither the send nor disappearance of a
+window counts as exit. No scope, process group or descendant is signalled.
+Setup, Disk Utility, panels, built-ins, elevated windows and unassociated
+clients (including Files-launched openers) cannot be targeted. Terminal
+can quit cooperatively but isn't a force target because it owns PTY jobs.
+Build with matching `launch.h` and `libglyph.a`; the wire ABI is unchanged.
+
+The shell and dock are non-focusing panels. `C_PANEL_CLEAR` is transparent
+to hit-testing as well as painting. An outside press or bare Escape sends
+the expanded top panel a negative focus event to dismiss its popover,
+without focusing the panel or sending Escape to the current document.
+
+## Adaptive clients
+
+With a development Glyph SDK that defines `LUMEN_WIN_FLAG_ADAPTIVE`,
+an ordinary window can request logical dimensions. The display heuristic
+uses quarter steps, not a physical DPI measurement: 1× below 900 lines,
+1.25× at 900, 1.5× at 1080, 1.75× at 1200, 2× at 1440 and up to 3×
+at 2160. It leaves at least 800 logical pixels across when possible.
+`comp_adapt_size` fits the scaled size proportionally inside the available
+client area, subtracting panel reservations, title and borders. At
+1600×900, for example, Calculator gets 500×675 and Settings gets
+1062×738. Only a window already too large at 1× goes into compact layout.
+The reply describes
+real pixels exactly as before. Input is also in pixels; the application
+lays out and rasterizes against its returned surface. No proxy bitmap
+stretch is involved. Fixed legacy clients, fullscreen surfaces, panels
+and the shell's own metrics are unchanged. Lumen scales Welcome, system
+information, the error viewer, Quick Terminal's grid and header, the
+switcher and confirmation dialogs. Hit tests use the painted pixel bounds.
+
+This is a compatible create-time opt-in, not dynamic per-monitor scaling.
+Use the matching v2 SDK for both sides when testing. Turning animations
+off skips open, restore and focus transitions and ends any transition
+on the next animation check. Preview hints and geometry are identical
+with motion disabled.
+
+## Scene and damage
+
+`src/scene.c` uses the same painter for full and partial frames. The
+backbuffer holds the last *composited* frame, not a clean copy of the
+wallpaper. Restoring a small damaged area and redrawing a whole translucent
+window over it would compound its shadow and sample its own pixels for blur.
+
+For a stable stack, `repair` starts with local damage. It expands through
+overlapping glass by the blur radius, reserving a second halo for sampling.
+Only the first halo needs presentation. Reconstruct from the highest layer
+that fully covers the affected region and has a usable backdrop. A fully
+covered update still changes the retained client surface for a later raise
+or switcher preview. When no blur repair is needed, panels and large client
+regions reuse the same 256 KiB scratch space in strips to compare changed
+row spans in RAM. A text edit and a distant status update need not send the
+intervening rows to the video device.
+
+When geometry, overlays, animation, an invalid cache or a patch exceeding
+the scratch limit require repainting whole windows:
+
+1. Invalidate glass when external damage or a changed lower layer intersects
+   its bounds. A content-only change can reuse its own cached backdrop.
+2. Grow the paint set until every visible surface intersecting a damaged
+   area is included, accounting for shadow and animation extents. Merge
+   overlapping rectangles when that costs no extra area. Disjoint stacks
+   stay untouched; overflow falls back to a full repaint.
+3. After consuming client updates, restore the background. In stack order,
+   paint the title into the window surface. Sample the backdrop **before**
+   drawing this window's shadow, then resolve the surface with coverage at
+   the corners. Content callbacks paint their entire client area. Lumen
+   owns the frame and does not call Glyph's standalone chrome renderer.
+4. Draw transient overlays last. Present the affected rows, applying Night
+   Light only at this last step. Draw the adjustment guide or a brief
+   focus underline above the clean scene, below the cursor. Restore just
+   the old strips and badge from the backbuffer on change. No save-under
+   allocation, client repaint, recurring idle frame or blur for arrow keys.
+   `syscall(515, 0)` signals presentation.
+
+The compositor reads a chromeless proxy directly from `blit_src`. For a
+regular window `client_snapshot` compares rows against the previous client
+pixels on `DAMAGE`, copying changed spans into the existing local surface.
+The damage bounds include the border and title offset. First presentation
+and a pending full repaint use a straight copy. The result is independent
+of later writes to the mapping; a chrome-only redraw never fetches pixels
+from an app that's still preparing its next frame.
+
+### Full-window glass
+
+Lumen paints the glass title independently of client support. Clients set
+`LUMEN_WIN_FLAG_GLASS` at creation to use Glyph's `material.h` format in the
+body. Panels use the same bit in the previously reserved flags word.
+The wire sizes, mapping, resize and DAMAGE protocol are unchanged. An
+ordinary unflagged client still uses XRGB and its legacy key (`C_TERM_BG`
+for proxies, `C_SHADOW` for local chrome). A literal key in a flagged
+document or photo is just a color. `C_PANEL_CLEAR` still cuts holes in
+panels for paint and hit testing.
+
+The cache holds untinted RGB blurred at radius 10, not a copy of the app.
+The title and body sample one continuous pane. Legacy opaque clients only
+need the title strip plus the filter radius; a later keyed frame grows
+the cache. `repaint` restores the whole frame for transient overlays without
+forcing every lower pane to reblur. `full_redraw` also invalidates backdrops.
+A new proxy waits for its first DAMAGE before joining the paint set.
+An opening window damages its own bounds, including the lift, through the
+final stationary frame. A moving or newly settled lower window still
+invalidates overlapping panes above it. Rectangular interiors do not need
+the per-pixel corner and border checks; panels retain their hole handling.
+
+Opening windows sample the backdrop at the resting position so a short
+eased lift can reuse one glass pane. During drag, allocation failure or with
+`LUMEN_NO_SOFTWARE_BLUR=1`, explicit materials resolve against a neutral
+theme color. Legacy keyed windows retain their tint fallback. Elevated
+windows keep a solid red header, including the quick terminal.
+
+## Window protocol
+
+`src/lumen_server.c` handles up to eight clients and eight windows per
+connection, subject to the global limit. Glyph's `lumen_proto.h` and
+`lumen_client.c` are the protocol sources of truth. The initial
+`lumen_hello_t` checks magic and version; subsequent messages are
+`lumen_msg_hdr_t { op, len }` plus a typed payload.
+
+| Request | Effect |
+| --- | --- |
+| `CREATE_WINDOW` / `CREATE_PANEL` | Create a framed app, fullscreen launcher or anchored panel. |
+| `DAMAGE` | Reveal on first frame and mark client content dirty. |
+| `SET_TITLE` / `SET_ADMIN` | Update the title or elevated-session indicator. |
+| `RESIZE_BUFFER` / `RESIZE_SELF` | Reply to `EV_RESIZED` or resize an anchored panel. |
+| `SET_MENU` / `INVOKE_FOCUSED_MENU` | Publish the active menu or deliver a selected command. |
+| `ACTIVATE_WINDOW` | Raise or restore by global id. |
+| `INVOKE` | Resolve a shell action or `/apps` bundle. |
+| `DRAG_START` | Transfer the current content drag to the compositor. |
+| `COPY` / `PASTE` | Store a typed session selection or send `EV_PASTE` to the focused requester. |
+| `MODIFIED` | Set or clear an unsaved-document flag on the requesting client's window. |
+| `MEDIA_VOLUME` | Accept a 0–100 playback level from the top panel and save it for the active session. |
+| `DESTROY_WINDOW` | Release window, mapping, descriptor and proxy. |
+
+Creation and resize return geometry and a `memfd` via `SCM_RIGHTS`. Lumen
+maps it read-only. The client draws privately, copies into the shared buffer
+and sends `DAMAGE`. The server sends input, focus and close requests over
+the same stream. The dock subscribes to `WINDOW_LIST`; the top panel gets
+`MENU_STATE`. EOF tears down the connection and its windows.
+
+### Live preferences
+
+Once a second Lumen reloads the active user's Glyph preferences. On a change
+it sends one empty `EV_THEME` per glass-capable app connection. Each client
+reloads its own preferences and repaints. The shell and dock start outside the
+user session, so they get `EV_PANEL_THEME` instead, both at panel creation and
+on change. The payload is a snapshot of display preferences and media volume,
+not a home directory or wallpaper path. The shell submits its slider on release;
+Lumen reports a failed save and sends the previous value back to the panel.
+Playback gain is applied in Tunes and Video, not by the compositor.
+
+### Focused menus
+
+`src/menu.c` bounds the counts and emits only the v2 layout. Unknown
+`SET_MENU` lengths are reported and the sending connection is closed. The
+app creates windows with connection-local IDs, so both Files and Editor can
+call their first window `1`. The top panel receives the **global** ID in
+`MENU_STATE` so it can distinguish those windows and close an open dropdown.
+The actual `MENU_INVOKE` still goes to the app using its **local** ID.
+
+Alt+/ enters menu navigation on the supervised `/bin/lumen-shell`
+connection only. Lumen sends `EV_KEY` `0xf5`, then only arrows, Tab,
+Space and Enter. Opening a notification does not start navigation. Esc,
+focus changes, lock and other shortcuts cancel it. Ordinary typing
+dismisses the menu and still goes to the document. Quick Terminal keeps
+its Alt sequences. A selection must match the global window ID at the
+press or keyboard activation and a nonempty command in the last published
+menu. Replacing that menu invalidates any outstanding selection.
+
+Each panel connection remembers its last complete snapshot. A new panel
+therefore gets the current menu even when focus hasn't changed. Stack changes
+and focused-app publications trigger updates, not every compositor tick. The
+empty state clears the bar once; it is also the initial state of a new shell.
+
+## Integration and verification
+
+Build Lumen, panels, Setup and applications together against Glyph 2.0.0.
+Glyph 1.x used the same v1 handshake for two incompatible menu layouts.
+Lumen now answers an unsupported hello with status 1 and closes before
+registering the client. Protocol 2 fixes both `SET_MENU` and `MENU_STATE`
+at 6×12 (2,504 bytes). Do not deploy this server with v1 binaries.
+
+Run `make test GLYPH_SRC=/path/to/glyph` with the matching Glyph sources.
+This compiles the actual window management and scene code for the host,
+using test doubles for sockets, app discovery, icons and screenshot I/O.
+It compares partial frames to clean repaints, including padded pitch,
+overlap, glass, and Night Light. It also checks keyboard capture, cancellation,
+resize request counts, focus and reduced motion, adaptive client dimensions,
+and scaled guide, search and confirmation hit testing through 3840×2160.
+`tests/menu.c` separately uses a real socket pair and Glyph's client codec
+to exercise size rejection, panel snapshots, menu invocation and clearing.
+
+For integration, boot a desktop image with both rebuilt packages. Check
+`[BASTION] greeter ready`, `[LUMEN] ready`, `[SHELL] ready` and `[DOCK] ready`.
+Launch Files from Welcome search, snap it left, minimize, search for Files
+and choose Restore. Open its Files menu, then tile Editor on the right.
+Toggle the quick terminal and check that typing returns to the previous
+app. Repeat with light mode and animations disabled.

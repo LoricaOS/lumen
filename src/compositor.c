@@ -1,1738 +1,758 @@
-/* compositor.c -- Lumen window management and dirty-rect compositing */
+/* Lumen window stack, placement and input. Painting lives in scene.c. */
 #include "compositor.h"
-#include <glyph_cursor.h>
 #include "lumen_server.h"
-#include <glyph.h>
-#include <font.h>
+#include "switcher.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
-/* Defined with the rest of the DnD machinery below comp_composite. */
-static void draw_dnd_ghost(compositor_t *c);
+enum { SNAP_EDGE_PX = 8, GRIP = 17, MIN_CLIENT_W = 398, MIN_CLIENT_H = 300,
+       FRAME_W = 2 * GLYPH_BORDER_WIDTH, FRAME_H = FRAME_W + GLYPH_TITLEBAR_HEIGHT };
 
-/* Window open animation duration (ms). */
-#define ANIM_OPEN_MS 150ULL
-
-/* Work area reserved for a maximized/snapped window: the top bar up top and a
- * dock allowance at the bottom. ponytail: heuristic dock reserve (the dock is a
- * separate panel process whose height the compositor doesn't query); tune if
- * the dock height changes. */
-#define WORK_TOP_RESERVE    28
-#define WORK_BOTTOM_RESERVE 96
-#define DOUBLE_CLICK_MS     400ULL
-#define SNAP_EDGE_PX        8     /* drag cursor within this of an edge → snap */
-
-/* Monotonic milliseconds for animation timing. */
-static unsigned long long
-now_ms(void)
+static int clamp(int v, int lo, int hi)
 {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (unsigned long long)ts.tv_sec * 1000ULL +
-           (unsigned long long)ts.tv_nsec / 1000000ULL;
+    return v < lo ? lo : v > hi ? hi : v;
 }
 
-
-/* ---- Helpers ---- */
-
-/* Soft drop-shadow margin around chromed windows. win_screen_rect inflates a
- * shadowed window's footprint by this so dirty-rect tracking repaints the
- * shadow on move/close (no smear). Must comfortably exceed the shadow spread
- * + downward offset used in draw_window_shadow. */
-#define SHADOW_PAD 30
-
-/* Total window bounds on screen (including chrome + soft shadow). */
-static glyph_rect_t
-win_screen_rect(glyph_window_t *win)
-{
-    glyph_rect_t r;
-    r.x = win->x;
-    r.y = win->y;
-    r.w = win->surf_w;
-    r.h = win->surf_h;
-    /* Chromed (non-chromeless) windows cast a soft shadow that extends past
-     * their surface; reserve that area so damage tracking covers it. */
-    if (!win->chromeless) {
-        r.x -= SHADOW_PAD;
-        r.y -= SHADOW_PAD;
-        r.w += 2 * SHADOW_PAD;
-        r.h += 2 * SHADOW_PAD;
-    }
-    return r;
-}
-
-/* Vertical desktop gradient color at row y (used when no wallpaper is set).
- * Both the full-redraw and dirty-rect background fills use this so a repainted
- * sub-region is bit-identical to the original paint (no seam). */
-/* Vertical interpolation a→b over [0,h). */
-static uint32_t
-lerp_col(uint32_t a, uint32_t b, int y, int h)
-{
-    if (h <= 1) return a;
-    int ar = (a >> 16) & 0xFF, ag = (a >> 8) & 0xFF, ab = a & 0xFF;
-    int br = (b >> 16) & 0xFF, bg = (b >> 8) & 0xFF, bb = b & 0xFF;
-    int rr = ar + (br - ar) * y / (h - 1);
-    int rg = ag + (bg - ag) * y / (h - 1);
-    int rb = ab + (bb - ab) * y / (h - 1);
-    return ((uint32_t)rr << 16) | ((uint32_t)rg << 8) | (uint32_t)rb;
-}
-
-/* Blend a*wa + b*(256-wa), wa in [0,256]. */
-static uint32_t
-blend_col(uint32_t a, uint32_t b, int wa)
-{
-    int ar = (a >> 16) & 0xFF, ag = (a >> 8) & 0xFF, ab = a & 0xFF;
-    int br = (b >> 16) & 0xFF, bg = (b >> 8) & 0xFF, bb = b & 0xFF;
-    int rr = (ar * wa + br * (256 - wa)) >> 8;
-    int rg = (ag * wa + bg * (256 - wa)) >> 8;
-    int rb = (ab * wa + bb * (256 - wa)) >> 8;
-    return ((uint32_t)rr << 16) | ((uint32_t)rg << 8) | (uint32_t)rb;
-}
-
-/* Desktop background color for row y, per the selected wallpaper preset.
- * Both the full-redraw and dirty-rect fills use this so a repainted sub-region
- * is bit-identical to the original paint (no seam). */
-static uint32_t
-desktop_bg_at(int y, int h)
-{
-    switch (glyph_theme_wallpaper()) {
-    case 1:  /* Midnight — flat deep chrome */
-        return THEME_BG;
-    case 2:  /* Slate — raised-surface to deep gradient */
-        return lerp_col(THEME_SURFACE_2, THEME_BG, y, h);
-    case 3:  /* Accent — accent-tinted gradient */
-        return lerp_col(blend_col(THEME_ACCENT, THEME_DESKTOP_TOP, 96),
-                        THEME_DESKTOP_BOT, y, h);
-    default: /* LoricaOS — the default top→bottom gradient */
-        return lerp_col(THEME_DESKTOP_TOP, THEME_DESKTOP_BOT, y, h);
-    }
-}
-
-/* Only preset 0 ("LoricaOS") is backed by the brand bitmap; presets 1..3 are the
- * procedural gradients in desktop_bg_at. Gating the blit on the live pref is what
- * makes the Settings wallpaper picker actually switch backdrops (the image would
- * otherwise always mask the presets). full_redraw is forced on pref change. */
-static int
-use_wallpaper_image(compositor_t *c)
-{
-    return c->wallpaper.pixels != NULL && glyph_theme_wallpaper() == 0;
-}
-
-/* Check if screen point is inside a window's total area */
-static int
-point_in_window(glyph_window_t *win, int px, int py)
-{
-    return px >= win->x && px < win->x + win->surf_w &&
-           py >= win->y && py < win->y + win->surf_h;
-}
-
-/* ---- Init ---- */
-
-void
-comp_init(compositor_t *c, uint32_t *fb, uint32_t *backbuf,
-          int w, int h, int pitch)
+void comp_init(compositor_t *c, uint32_t *fb, uint32_t *backbuf,
+               int w, int h, int pitch)
 {
     memset(c, 0, sizeof(*c));
-    c->fb.buf = fb;
-    c->fb.w = w;
-    c->fb.h = h;
-    c->fb.pitch = pitch;
+    c->fb = (surface_t){ .buf = fb, .w = w, .h = h, .pitch = pitch };
+    c->back = c->fb;
     c->back.buf = backbuf;
-    c->back.w = w;
-    c->back.h = h;
-    c->back.pitch = pitch;
     c->cursor_x = w / 2;
     c->cursor_y = h / 2;
+    c->snap = SNAP_NONE;
     c->full_redraw = 1;
     const char *no_blur = getenv("LUMEN_NO_SOFTWARE_BLUR");
     c->disable_software_blur = no_blur && strcmp(no_blur, "1") == 0;
 }
 
-/* ---- Open animation ---- */
-
-/* Begin a window's open (scale+fade) animation. Chromeless windows (dropdown,
- * launcher, dock) are not animated. */
-void
-comp_start_open_anim(glyph_window_t *win)
+/* Panels are pointer-only. Chromeless keyboards (launcher and dropdown)
+ * participate in focus, but the dock and shell never do. */
+static int focusable(glyph_window_t *w)
 {
-    if (!win || win->chromeless)
-        return;
-    /* Re-read prefs at trigger time (cheap, one small file) so toggling
-     * animations in Settings takes effect for the running compositor without
-     * a restart. No accent side effects — only the runtime prefs are reread. */
-    glyph_theme_reload_prefs();
-    if (!glyph_theme_animations())
-        return;
-    win->anim = 1;
-    win->anim_t0_ms = now_ms();
+    return w->visible && w->presented && (!w->chromeless || w->on_key);
 }
 
-/* True while any window is mid-open-animation; clears finished ones. */
-int
-comp_has_anim(compositor_t *c)
+static void focus(compositor_t *c, glyph_window_t *w)
 {
-    unsigned long long now = now_ms();
-    int any = 0;
-    for (int i = 0; i < c->nwindows; i++) {
-        glyph_window_t *w = c->windows[i];
-        if (!w->anim)
-            continue;
-        if (now - w->anim_t0_ms >= ANIM_OPEN_MS)
-            w->anim = 0;
-        else
-            any = 1;
+    if (w == c->focused) return;
+    comp_cancel_frame(c);
+    if (c->focus_glow) {
+        c->focus_glow = 0;
+        c->preview_dirty = 1;
     }
-    if (screenshot_active())          /* keep frames flowing for flash/preview */
-        any = 1;
-    return any;
-}
-
-/* ---- Window management ---- */
-
-/* Index of the first always-on-top window, or nwindows if none. On-top windows
- * are kept as a contiguous group at the end of the z-order (the array tail), so
- * compositing (draw in order) and hit-testing (scan from the top) both keep
- * them above normal windows with no special-casing in those loops. */
-static int
-first_ontop(compositor_t *c)
-{
-    for (int i = 0; i < c->nwindows; i++)
-        if (c->windows[i]->always_on_top)
-            return i;
-    return c->nwindows;
-}
-
-void
-comp_add_window(compositor_t *c, glyph_window_t *win)
-{
-    if (c->nwindows >= MAX_WINDOWS)
-        return;
-    /* Normal windows insert just below the on-top group; on-top windows append. */
-    int pos = win->always_on_top ? c->nwindows : first_ontop(c);
-    for (int i = c->nwindows; i > pos; i--)
-        c->windows[i] = c->windows[i - 1];
-    c->windows[pos] = win;
-    c->nwindows++;
-    if (win->gid == 0)
-        win->gid = ++c->next_gid;
-    c->windows_changed = 1;
-    c->focused = win;
-    win->focused_window = 1;
-    c->full_redraw = 1;
-    /* In-process windows are presented immediately → animate their open here.
-     * Proxy windows present on first DAMAGE; lumen_server starts their anim. */
-    if (win->presented && !win->chromeless)
-        comp_start_open_anim(win);
-}
-
-void
-comp_remove_window(compositor_t *c, glyph_window_t *win)
-{
-    int idx = -1;
-    for (int i = 0; i < c->nwindows; i++) {
-        if (c->windows[i] == win) {
-            idx = i;
-            break;
-        }
+    switcher_cancel_quit(c);
+    if (c->focused) {
+        c->focused->focused_window = 0;
+        glyph_window_mark_all_dirty(c->focused);
+        lumen_proxy_notify_focus(c->focused, 0);
     }
-    if (idx < 0)
-        return;
-
-    /* Mark the window's screen area as dirty before removal */
-    comp_add_dirty(c, win_screen_rect(win));
-
-    for (int i = idx; i < c->nwindows - 1; i++)
-        c->windows[i] = c->windows[i + 1];
-    c->nwindows--;
-
-    if (c->focused == win)
-        c->focused = c->nwindows > 0 ? c->windows[c->nwindows - 1] : NULL;
-    if (c->drag_win == win) {
-        c->drag_win = NULL;
-        c->dragging = 0;
+    c->focused = w;
+    if (w) {
+        w->focused_window = 1;
+        glyph_window_mark_all_dirty(w);
+        lumen_proxy_notify_focus(w, 1);
     }
-    if (c->content_drag_win == win)
-        c->content_drag_win = NULL;
-    if (c->dnd_source == win) {
-        /* source died mid-drag — cancel the whole gesture */
-        c->dnd_active = 0;
-        c->dnd_source = NULL;
-        c->dnd_over = NULL;
-    }
-    if (c->dnd_over == win)
-        c->dnd_over = NULL;
-
-    /* Update focused_window flags */
-    for (int i = 0; i < c->nwindows; i++)
-        c->windows[i]->focused_window = (c->windows[i] == c->focused) ? 1 : 0;
-
-    glyph_window_destroy(win);
-    c->full_redraw = 1;
     c->windows_changed = 1;
 }
 
-void
-comp_raise_window(compositor_t *c, glyph_window_t *win)
+void comp_focus_top(compositor_t *c)
 {
-    int idx = -1;
-    for (int i = 0; i < c->nwindows; i++) {
-        if (c->windows[i] == win) {
-            idx = i;
-            break;
-        }
-    }
-    if (idx < 0)
-        return;
-
-    /* On-top windows raise to the very top; normal windows raise only to the
-     * top of the normal group (just below the on-top group), so a raised window
-     * never covers the dock/panels. */
-    int target = win->always_on_top ? c->nwindows - 1 : first_ontop(c) - 1;
-    if (target < 0)
-        target = 0;
-    if (idx == target)
-        return;
-
-    if (idx < target)
-        for (int i = idx; i < target; i++)
-            c->windows[i] = c->windows[i + 1];
-    else
-        for (int i = idx; i > target; i--)
-            c->windows[i] = c->windows[i - 1];
-    c->windows[target] = win;
-    c->full_redraw = 1;
-    c->windows_changed = 1;   /* focus/stacking changed → refresh the dock */
-}
-
-glyph_window_t *
-comp_window_at(compositor_t *c, int x, int y)
-{
-    for (int i = c->nwindows - 1; i >= 0; i--) {
-        glyph_window_t *win = c->windows[i];
-        if (!win->visible)
-            continue;
-        if (point_in_window(win, x, y))
-            return win;
-    }
-    return NULL;
-}
-
-/* ---- Dirty rect management ---- */
-
-void
-comp_add_dirty(compositor_t *c, glyph_rect_t r)
-{
-    if (glyph_rect_empty(r))
-        return;
-
-    /* Clamp to screen */
-    if (r.x < 0) { r.w += r.x; r.x = 0; }
-    if (r.y < 0) { r.h += r.y; r.y = 0; }
-    if (r.x + r.w > c->fb.w) r.w = c->fb.w - r.x;
-    if (r.y + r.h > c->fb.h) r.h = c->fb.h - r.y;
-
-    if (r.w <= 0 || r.h <= 0)
-        return;
-
-    if (c->ndirty < MAX_DIRTY_RECTS) {
-        c->dirty_rects[c->ndirty++] = r;
-    } else {
-        /* Overflow: union into last rect */
-        c->dirty_rects[MAX_DIRTY_RECTS - 1] =
-            glyph_rect_union(c->dirty_rects[MAX_DIRTY_RECTS - 1], r);
-    }
-}
-
-/* ---- Desktop selection box ---- */
-
-static void
-draw_selection_box(surface_t *s, compositor_t *c)
-{
-    if (!c->selecting) return;
-    int x0 = c->sel_x0 < c->sel_x1 ? c->sel_x0 : c->sel_x1;
-    int y0 = c->sel_y0 < c->sel_y1 ? c->sel_y0 : c->sel_y1;
-    int w = abs(c->sel_x1 - c->sel_x0);
-    int h = abs(c->sel_y1 - c->sel_y0);
-    if (w < 2 || h < 2) return;
-    /* Translucent accent fill */
-    draw_blend_rect(s, x0, y0, w, h, THEME_ACCENT, 40);
-    /* Border — slightly more opaque */
-    draw_blend_rect(s, x0, y0, w, 1, THEME_ACCENT, 150);
-    draw_blend_rect(s, x0, y0 + h - 1, w, 1, THEME_ACCENT, 150);
-    draw_blend_rect(s, x0, y0, 1, h, THEME_ACCENT, 150);
-    draw_blend_rect(s, x0 + w - 1, y0, 1, h, THEME_ACCENT, 150);
-}
-
-/* ---- Composite ---- */
-
-/* Blit modes: 0 = full frost (blur+tint+keyed), 1 = fast frost (tint+keyed,
- * no blur — used during drag for non-dragged windows), 2 = opaque (dragged window) */
-#define BLIT_FROST      0
-#define BLIT_FAST_FROST  1
-#define BLIT_OPAQUE      2
-
-/* Soft drop shadow behind a chromed window: a stack of expanding translucent
- * black rounded rects, offset downward, building a gradient penumbra that the
- * window body then covers (only the rim/below shows).
- *
- * The shadow geometry is INTENTIONALLY focus-independent: focus is conveyed by
- * the unfocused-window dim overlay (inside the surface rect, which repaints on
- * focus change) and the dimmed traffic lights. A focus-dependent shadow size
- * would need the out-of-surface shadow region marked dirty on every focus
- * change (which the surface-sized mark_all_dirty does not cover), leaving a
- * stale shadow ring. Keeping it fixed means the shadow only ever changes on
- * move/open/close — exactly the events that dirty the SHADOW_PAD-expanded
- * win_screen_rect. Must stay within SHADOW_PAD. */
-/* Integer sqrt for the shadow's corner distances (args < ~2*SPREAD²). */
-static int
-isqrt_small(int v)
-{
-    int s = 0;
-    while ((s + 1) * (s + 1) <= v)
-        s++;
-    return s;
-}
-
-static void
-draw_window_shadow(surface_t *back, glyph_window_t *win)
-{
-    int bd = GLYPH_BORDER_WIDTH;
-    int tb = GLYPH_TITLEBAR_HEIGHT;
-    int w = win->client_w + 2 * bd;
-    int h = win->client_h + tb + 2 * bd;
-    int x = win->x, y = win->y;
-
-    /* Per-pixel penumbra: alpha falls off quadratically with the Euclidean
-     * distance to the window rect shifted down by S_OFF. Euclidean distance
-     * to a rect rounds the shadow's corners naturally (no banding, unlike
-     * the old stacked-layer approach). Pixels the window body will cover
-     * are skipped — only the visible ring is computed.
-     * S_OFF + S_SPREAD must stay within SHADOW_PAD. */
-    enum { S_OFF = 6, S_SPREAD = 20, S_AMAX = 96 };
-    int sy0 = y + S_OFF, sy1 = y + S_OFF + h;          /* shadow rect rows */
-    int x0 = x - S_SPREAD,         x1 = x + w + S_SPREAD;
-    int y0 = y - S_SPREAD + S_OFF, y1 = sy1 + S_SPREAD;
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 > back->w) x1 = back->w;
-    if (y1 > back->h) y1 = back->h;
-
-    for (int py = y0; py < y1; py++) {
-        int dy = py < sy0 ? sy0 - py : (py >= sy1 ? py - sy1 + 1 : 0);
-        uint32_t *row = &back->buf[py * back->pitch];
-        for (int px = x0; px < x1; px++) {
-            /* Window body covers this span — jump past it. */
-            if (py >= y && py < y + h && px >= x && px < x + w) {
-                px = x + w - 1;
-                continue;
-            }
-            int dx = px < x ? x - px : (px >= x + w ? px - (x + w) + 1 : 0);
-            int d = dx == 0 ? dy
-                  : dy == 0 ? dx
-                  : isqrt_small(dx * dx + dy * dy);
-            if (d >= S_SPREAD)
-                continue;
-            int q = S_SPREAD - d;
-            int a = S_AMAX * q * q / (S_SPREAD * S_SPREAD);
-            int inv = 255 - a;
-            uint32_t bg = row[px];
-            row[px] = ((((bg >> 16) & 0xFF) * inv / 255) << 16) |
-                      ((((bg >> 8)  & 0xFF) * inv / 255) << 8)  |
-                       (((bg        & 0xFF) * inv / 255));
-        }
-    }
-}
-
-/* Render one frame of a window's open animation: its opaque client content
- * scaled toward the client center + faded in (ease-out). No chrome/frost during
- * the brief animation — it snaps to the full frosted window when done. */
-static void
-draw_window_open_anim(surface_t *back, glyph_window_t *win, unsigned long long el)
-{
-    int p = (int)(el * 256ULL / ANIM_OPEN_MS);       /* 0..256 */
-    if (p > 256) p = 256;
-    int inv = 256 - p;
-    int e = 256 - (inv * inv / 256) * inv / 256;     /* ease-out cubic, 0..256 */
-    if (e < 0) e = 0;
-    if (e > 256) e = 256;
-    int alpha = e > 255 ? 255 : e;
-    int sc = 236 + (256 - 236) * e / 256;            /* 0.92 .. 1.0 (×256) */
-
-    uint32_t *base = win->surface.buf;
-    if (!base) return;
-    int bd = GLYPH_BORDER_WIDTH, tb = GLYPH_TITLEBAR_HEIGHT;
-    int cw = win->client_w, ch = win->client_h;
-    int cox = win->x + bd, coy = win->y + tb + bd;   /* client screen origin */
-    int dw = cw * sc / 256, dh = ch * sc / 256;
-    int dx = (cox + cw / 2) - dw / 2;                /* scale about client center */
-    int dy = (coy + ch / 2) - dh / 2;
-    /* Client content lives at (bd, tb+bd) within the chrome-padded surface. */
-    const uint32_t *csrc = &base[(tb + bd) * win->surface.pitch + bd];
-    draw_blit_scaled_alpha(back, dx, dy, dw, dh, csrc, cw, ch,
-                           win->surface.pitch, alpha, C_SHADOW);
-}
-
-/* Window corner radius in the compositor (matches glyph window.c CORNER_R). */
-#define WIN_CORNER_R   R_MD
-#define WIN_CORNER_MAX 16   /* fixed save-block size; must be >= WIN_CORNER_R */
-
-/* Save an r×r block of the backbuffer at (bx,by) into buf (out-of-bounds → 0). */
-static void
-save_corner_block(surface_t *back, int bx, int by, int r, uint32_t *buf)
-{
-    for (int j = 0; j < r; j++)
-        for (int i = 0; i < r; i++) {
-            int x = bx + i, y = by + j;
-            buf[j * r + i] = (x >= 0 && x < back->w && y >= 0 && y < back->h)
-                             ? back->buf[y * back->pitch + x] : 0;
-        }
-}
-
-/* Restore the rounded-OFF pixels of one window corner from a saved block so the
- * square-composited window reads as rounded (the saved background — desktop +
- * shadow — shows through the corner). corner: 0=TL 1=TR 2=BL 3=BR. */
-static void
-round_window_corner(surface_t *back, int wx, int wy, int tw, int th,
-                    int r, int corner, const uint32_t *saved)
-{
-    int bx, by, cx, cy;
-    switch (corner) {
-    case 0: bx = wx;          by = wy;          cx = wx + r;          cy = wy + r;          break;
-    case 1: bx = wx + tw - r; by = wy;          cx = wx + tw - r - 1; cy = wy + r;          break;
-    case 2: bx = wx;          by = wy + th - r; cx = wx + r;          cy = wy + th - r - 1; break;
-    default:bx = wx + tw - r; by = wy + th - r; cx = wx + tw - r - 1; cy = wy + th - r - 1; break;
-    }
-    for (int j = 0; j < r; j++)
-        for (int i = 0; i < r; i++) {
-            int x = bx + i, y = by + j;
-            int dx = x - cx, dy = y - cy;
-            if (dx * dx + dy * dy > r * r) {       /* outside the rounded arc */
-                if (x >= 0 && x < back->w && y >= 0 && y < back->h)
-                    back->buf[y * back->pitch + x] = saved[j * r + i];
-            }
-        }
-}
-
-/* The footprint a frosted window blurs: its full surface rect. (Chromed and
- * chromeless frosted windows both blur (x,y,surf_w,surf_h) — for chromed
- * windows total_w/total_h == surf_w/surf_h because GLYPH_SHADOW_OFFSET == 0.) */
-static glyph_rect_t
-blur_footprint_rect(glyph_window_t *win)
-{
-    glyph_rect_t r = { win->x, win->y, win->surf_w, win->surf_h };
-    return r;
-}
-
-/* Frosted-glass PANEL cache (per window). The "panel" is the blurred + tinted +
- * bordered glass substrate of a frosted window — i.e. everything UNDER its
- * title/traffic-lights/client content. Both the blur and the tints take only the
- * backdrop (desktop + windows below) plus constant tint colours as input, so the
- * panel is invariant on a content-only frame and changes only when the backdrop
- * does (or admin/theme, which force a full redraw). It is therefore cached and
- * stamped exactly like the blur was (this reuses the SAME per-window buffer and
- * the SAME validity flag the blur cache used — comp_update_blur_validity clears
- * win->blur_cache_valid on any backdrop change). Caching the tints too removes
- * the whole-client alpha-blend (the biggest per-frame bucket) from content-only
- * frames, on top of the blur. Per-frame chrome (title, traffic lights, client
- * keyed blit, unfocused dim, rounded corners) is still drawn fresh on top. */
-
-/* Clamped footprint (x,y,surf_w,surf_h) ∩ backbuffer — the region the panel
- * occupies and the cache stores. */
-static void
-panel_footprint(glyph_window_t *win, int back_w, int back_h,
-                int *ox, int *oy, int *ow, int *oh)
-{
-    int fx = win->x, fy = win->y;
-    int x0 = fx < 0 ? 0 : fx;
-    int y0 = fy < 0 ? 0 : fy;
-    int x1 = fx + win->surf_w; if (x1 > back_w) x1 = back_w;
-    int y1 = fy + win->surf_h; if (y1 > back_h) y1 = back_h;
-    *ox = x0; *oy = y0; *ow = x1 - x0; *oh = y1 - y0;
-}
-
-/* ── Panel cut-out (C_PANEL_CLEAR) ───────────────────────────────────────
- * A panel is frosted across its whole rectangle. A panel that has grown to
- * hold a dropdown is mostly empty space, and frosting that would put a
- * translucent slab across the screen — so the client fills the empty space
- * with C_PANEL_CLEAR and we restore the untouched desktop there.
- *
- * panel_clear_save stashes the backdrop before the frost runs and reports
- * whether any cut-out pixels exist at all (the common case is none, and then
- * nothing is copied); panel_clear_restore puts those pixels back afterwards. */
-static uint32_t *s_clear_save;
-static size_t    s_clear_cap;
-
-static int
-panel_clear_save(surface_t *back, glyph_window_t *win, const uint32_t *src)
-{
-    int x0, y0, cw, ch;
-    panel_footprint(win, back->w, back->h, &x0, &y0, &cw, &ch);
-    if (cw <= 0 || ch <= 0) return 0;
-
-    int sx = x0 - win->x, sy = y0 - win->y;   /* clip offset into src */
-    int any = 0;
-    for (int r = 0; r < ch && !any; r++) {
-        const uint32_t *srow = &src[(size_t)(sy + r) * win->surface.pitch + sx];
-        for (int c = 0; c < cw; c++)
-            if (srow[c] == C_PANEL_CLEAR) { any = 1; break; }
-    }
-    if (!any) return 0;
-
-    size_t need = (size_t)cw * ch;
-    if (need > s_clear_cap) {
-        uint32_t *nb = realloc(s_clear_save, need * sizeof(uint32_t));
-        if (!nb) return 0;               /* no save → skip the cut-out */
-        s_clear_save = nb; s_clear_cap = need;
-    }
-    for (int r = 0; r < ch; r++)
-        memcpy(&s_clear_save[(size_t)r * cw],
-               &back->buf[(size_t)(y0 + r) * back->pitch + x0],
-               (size_t)cw * sizeof(uint32_t));
-    return 1;
-}
-
-static void
-panel_clear_restore(surface_t *back, glyph_window_t *win, const uint32_t *src)
-{
-    int x0, y0, cw, ch;
-    panel_footprint(win, back->w, back->h, &x0, &y0, &cw, &ch);
-    if (cw <= 0 || ch <= 0 || !s_clear_save) return;
-
-    int sx = x0 - win->x, sy = y0 - win->y;
-    for (int r = 0; r < ch; r++) {
-        const uint32_t *srow = &src[(size_t)(sy + r) * win->surface.pitch + sx];
-        uint32_t *drow = &back->buf[(size_t)(y0 + r) * back->pitch + x0];
-        const uint32_t *save = &s_clear_save[(size_t)r * cw];
-        for (int c = 0; c < cw; c++)
-            if (srow[c] == C_PANEL_CLEAR)
-                drow[c] = save[c];
-    }
-}
-
-/* Cache hit: stamp the cached panel into the footprint. Returns 1 on hit, 0 on
- * miss (caller must render the panel then call panel_capture). */
-static int
-panel_try_stamp(surface_t *back, glyph_window_t *win)
-{
-    int x0, y0, cw, ch;
-    panel_footprint(win, back->w, back->h, &x0, &y0, &cw, &ch);
-    if (cw <= 0 || ch <= 0)
-        return 0;
-    if (!win->blur_cache_valid || !win->blur_cache ||
-        win->blur_cache_w != cw || win->blur_cache_h != ch ||
-        win->blur_cache_x != x0 || win->blur_cache_y != y0)
-        return 0;
-    for (int y = 0; y < ch; y++)
-        memcpy(&back->buf[(y0 + y) * back->pitch + x0],
-               &win->blur_cache[y * cw], (size_t)cw * sizeof(uint32_t));
-    return 1;
-}
-
-/* Capture the freshly-rendered panel (footprint of the backbuffer) into the
- * cache and mark it valid. */
-static void
-panel_capture(surface_t *back, glyph_window_t *win)
-{
-    int x0, y0, cw, ch;
-    panel_footprint(win, back->w, back->h, &x0, &y0, &cw, &ch);
-    if (cw <= 0 || ch <= 0)
-        return;
-    if (!win->blur_cache || win->blur_cache_w != cw || win->blur_cache_h != ch ||
-        win->blur_cache_x != x0 || win->blur_cache_y != y0) {
-        free(win->blur_cache);
-        win->blur_cache = malloc((size_t)cw * ch * sizeof(uint32_t));
-        if (!win->blur_cache) {
-            win->blur_cache_w = win->blur_cache_h = 0;
-            win->blur_cache_valid = 0;
-            return;     /* allocation failed — degrade to per-frame recompute */
-        }
-        win->blur_cache_w = cw; win->blur_cache_h = ch;
-        win->blur_cache_x = x0; win->blur_cache_y = y0;
-    }
-    for (int y = 0; y < ch; y++)
-        memcpy(&win->blur_cache[y * cw],
-               &back->buf[(y0 + y) * back->pitch + x0],
-               (size_t)cw * sizeof(uint32_t));
-    win->blur_cache_valid = 1;
-}
-
-/* Per-frame decision: is each frosted window's cached blurred backdrop still
- * valid? The backdrop changes iff (a) an EXTERNAL dirty rect overlaps the
- * footprint — i.e. one added by an event handler before per-window content
- * damage was collected: clock/volume repaint, window move/drag, a removed
- * window, selection/DnD ghost; or (b) some OTHER window whose own content
- * changed this frame (has_dirty) overlaps the footprint. A window's own content
- * damage is appended AFTER n_ext and never invalidates its own cache — that is
- * the win. Only windows BELOW W (lower z-index) are part of W's backdrop, so
- * only a dirty window below W invalidates it; a dirty window ABOVE W is painted
- * over W afterward and never changes its backdrop (without this, a terminal
- * typing on top of another window would needlessly re-blur the one beneath it
- * every frame). Move/resize is also caught structurally by the clamped-dims
- * check in panel_try_stamp/panel_capture (origin/size mismatch → miss). n_ext is
- * the dirty-rect count at composite entry; on dirty-list overflow we
- * conservatively invalidate everything. (The cache holds the blur+tint PANEL,
- * not just the blur — same buffer, same validity flag.) */
-static void
-comp_update_blur_validity(compositor_t *c, int n_ext)
-{
-    int overflow = (c->ndirty >= MAX_DIRTY_RECTS || n_ext >= MAX_DIRTY_RECTS);
-    for (int i = 0; i < c->nwindows; i++) {
-        glyph_window_t *W = c->windows[i];
-        if (!W->frosted || !W->visible || !W->presented)
-            continue;
-        if (overflow) { W->blur_cache_valid = 0; continue; }
-        glyph_rect_t Wf = blur_footprint_rect(W);
-        int stale = 0;
-        for (int ri = 0; ri < n_ext && !stale; ri++)
-            if (glyph_rect_intersects(c->dirty_rects[ri], Wf))
-                stale = 1;
-        /* Only windows BELOW W (index < i) are in W's backdrop. */
-        for (int j = 0; j < i && !stale; j++) {
-            glyph_window_t *J = c->windows[j];
-            if (!J->has_dirty || !J->visible || !J->presented)
-                continue;
-            if (glyph_rect_intersects(blur_footprint_rect(J), Wf))
-                stale = 1;
-        }
-        if (stale)
-            W->blur_cache_valid = 0;
-    }
-}
-
-/* Cursor position captured at the top of each composite, so blit_window_to_back
- * can decide whether the pointer is over a window's traffic-light cluster. */
-static int s_cur_x = -1, s_cur_y = -1;
-
-/* True if (mx,my) is over the traffic-light cluster of a chromed window (screen
- * coords). The cluster is the three 7px discs at btn_x = x+bd+8+7, spacing 22. */
-static int
-tl_cluster_hover(glyph_window_t *win, int mx, int my)
-{
-    if (win->chromeless) return 0;
-    int bd = GLYPH_BORDER_WIDTH, tb = GLYPH_TITLEBAR_HEIGHT;
-    int l = win->x + bd + 4;
-    int r = win->x + bd + 8 + 44 + 7 + 5;   /* right of the 3rd disc + slack */
-    return mx >= l && mx < r && my >= win->y && my < win->y + tb + bd;
-}
-
-static void
-blit_window_to_back(surface_t *back, glyph_window_t *win, int mode, int no_blur)
-{
-    /* Source pixels: a chromeless proxy window points blit_src at its
-     * client's shared memfd buffer (no second copy); everyone else uses
-     * surface.buf. */
-    uint32_t *src = win->blit_src ? win->blit_src : win->surface.buf;
-
-    /* Open animation: scale+fade the window in, then snap to normal. */
-    if (win->anim) {
-        unsigned long long el = now_ms() - win->anim_t0_ms;
-        if (el >= ANIM_OPEN_MS) {
-            win->anim = 0;          /* finished — fall through to normal render */
-        } else if (mode == BLIT_FROST) {
-            draw_window_open_anim(back, win, el);
+    for (int i = c->nwindows - 1; i >= 0; --i)
+        if (focusable(c->windows[i])) {
+            focus(c, c->windows[i]);
             return;
         }
-    }
-
-    /* Soft drop shadow under chromed windows. Only on full-quality frost
-     * passes (skipped mid-drag for smoothness; a full redraw restores it). */
-    if (!win->chromeless && mode == BLIT_FROST)
-        draw_window_shadow(back, win);
-
-    if (win->frosted && win->chromeless && mode != BLIT_OPAQUE) {
-        /* Chromeless frosted window (dock, dropdown terminal, fullscreen
-         * launcher). Panel = blur + a dark tint (~75% opacity); cached + stamped
-         * as one unit. Its corners are rounded to WIN_CORNER_R like every other
-         * window — save the 4 corner blocks of the backdrop first, restore them
-         * after compositing (this is what makes the dock a rounded slab instead
-         * of a square-topped rect). */
-        int rr = WIN_CORNER_R;
-        int tw = win->surf_w, th = win->surf_h;
-        uint32_t corner_tl[WIN_CORNER_MAX * WIN_CORNER_MAX];
-        uint32_t corner_tr[WIN_CORNER_MAX * WIN_CORNER_MAX];
-        uint32_t corner_bl[WIN_CORNER_MAX * WIN_CORNER_MAX];
-        uint32_t corner_br[WIN_CORNER_MAX * WIN_CORNER_MAX];
-        save_corner_block(back, win->x,           win->y,           rr, corner_tl);
-        save_corner_block(back, win->x + tw - rr, win->y,           rr, corner_tr);
-        save_corner_block(back, win->x,           win->y + th - rr, rr, corner_bl);
-        save_corner_block(back, win->x + tw - rr, win->y + th - rr, rr, corner_br);
-
-        /* A panel is frosted across its whole rectangle, but a panel that has
-         * grown to hold a dropdown is mostly empty space that must stay plain
-         * desktop. The client marks that space with C_PANEL_CLEAR; save the
-         * backdrop first so those pixels can be put back after the frost. */
-        int has_clear = panel_clear_save(back, win, src);
-
-        if (!(mode == BLIT_FROST && panel_try_stamp(back, win))) {
-            if (mode == BLIT_FROST && !no_blur)
-                draw_box_blur(back, win->x, win->y, tw, th, 10);
-            draw_blend_rect(back, win->x, win->y, tw, th, C_TERM_BG, 190);
-            if (mode == BLIT_FROST)
-                panel_capture(back, win);
-        }
-        draw_blit_keyed(back, win->x, win->y, src, tw, th, C_TERM_BG);
-
-        if (has_clear)
-            panel_clear_restore(back, win, src);
-
-        round_window_corner(back, win->x, win->y, tw, th, rr, 0, corner_tl);
-        round_window_corner(back, win->x, win->y, tw, th, rr, 1, corner_tr);
-        round_window_corner(back, win->x, win->y, tw, th, rr, 2, corner_bl);
-        round_window_corner(back, win->x, win->y, tw, th, rr, 3, corner_br);
-    } else if (win->frosted && mode != BLIT_OPAQUE) {
-        int bd = GLYPH_BORDER_WIDTH;
-        int tb = GLYPH_TITLEBAR_HEIGHT;
-        int total_w = win->client_w + 2 * bd;
-        int total_h = win->client_h + tb + 2 * bd;
-        int rr = WIN_CORNER_R;
-
-        /* Save the 4 corner blocks of the background (desktop + shadow) BEFORE
-         * compositing, so we can round the window's corners back to it after. */
-        uint32_t corner_tl[WIN_CORNER_MAX * WIN_CORNER_MAX];
-        uint32_t corner_tr[WIN_CORNER_MAX * WIN_CORNER_MAX];
-        uint32_t corner_bl[WIN_CORNER_MAX * WIN_CORNER_MAX];
-        uint32_t corner_br[WIN_CORNER_MAX * WIN_CORNER_MAX];
-        save_corner_block(back, win->x,                win->y,                rr, corner_tl);
-        save_corner_block(back, win->x + total_w - rr, win->y,                rr, corner_tr);
-        save_corner_block(back, win->x,                win->y + total_h - rr, rr, corner_bl);
-        save_corner_block(back, win->x + total_w - rr, win->y + total_h - rr, rr, corner_br);
-
-        /* Steps 1–4 form the frosted glass PANEL (blur + tints + borders),
-         * which depends only on the backdrop + constant tint colours → cache it
-         * as a unit and stamp on a content-only frame (full-quality frost only;
-         * fast-frost during a drag recomputes without the blur, as before). */
-        if (!(mode == BLIT_FROST && panel_try_stamp(back, win))) {
-            /* 1. Blur the entire window footprint (skip during fast frost) */
-            if (mode == BLIT_FROST && !no_blur)
-                draw_box_blur(back, win->x, win->y, total_w, total_h, 10);
-
-            /* 2. Titlebar tint. Normally a dark frosted glass; danger-red and
-             * near-opaque when the window's shell is an elevated admin session
-             * (admin flag set via LUMEN_OP_SET_ADMIN) so it's unmistakable.
-             * (Frosted chromed windows draw their chrome HERE, not from the
-             * client surface — so the red indicator must live in the compositor,
-             * matching window.c's non-frosted C_CHROME_ADMIN.) */
-            if (win->admin)
-                draw_blend_rect(back, win->x, win->y, total_w, tb + bd,
-                                0x00B0202A, 230);
-            else
-                draw_blend_rect(back, win->x, win->y, total_w, tb + bd,
-                                0x000F0E19, 160);
-
-            /* 3. Tint on client region — dark for terminals, light for widgets */
-            if (win->priv) {
-                /* Terminal: dark frosted glass matching terminal bg */
-                draw_blend_rect(back, win->x + bd, win->y + tb + bd,
-                                win->client_w, win->client_h,
-                                0x000A0A14, 160);
-            } else {
-                /* Widget window: dark translucent glass (not white) */
-                draw_blend_rect(back, win->x + bd, win->y + tb + bd,
-                                win->client_w, win->client_h,
-                                0x00151420, 190);
-            }
-
-            /* 4. Subtle border around entire window */
-            draw_blend_rect(back, win->x, win->y, total_w, 1, 0x00FFFFFF, 30);
-            draw_blend_rect(back, win->x, win->y + total_h - 1, total_w, 1, 0x00000000, 40);
-            draw_blend_rect(back, win->x, win->y, 1, total_h, 0x00FFFFFF, 20);
-            draw_blend_rect(back, win->x + total_w - 1, win->y, 1, total_h, 0x00000000, 30);
-
-            /* Capture blur+tints+borders for reuse next content-only frame. */
-            if (mode == BLIT_FROST)
-                panel_capture(back, win);
-        }
-
-        /* 5. Title text — drawn directly on frosted backbuffer (no halo) */
-        int title_cy = win->y + (tb + bd) / 2;
-        if (g_font_ui) {
-            int tw = font_text_width(g_font_ui, 13, win->title);
-            int tx = win->x + (total_w - tw) / 2;
-            int ty = title_cy - font_height(g_font_ui, 13) / 2;
-            font_draw_text(back, g_font_ui, 13, tx, ty, win->title, 0x00FFFFFF);
-        } else {
-            int len = 0;
-            const char *p = win->title;
-            while (*p++) len++;
-            int tx = win->x + (total_w - len * FONT_W) / 2;
-            draw_text_t(back, tx, win->y + bd + 5, win->title, 0x00FFFFFF);
-        }
-
-        /* 6. Traffic-light circles — drawn directly on backbuffer.
-         * Focused windows show full color; unfocused dim to grey (macOS). */
-        int btn_cy = title_cy;
-        int btn_x = win->x + bd + 8 + 7;
-        int tl_focused = win->focused_window;
-        uint32_t tl_r = tl_focused ? THEME_TL_RED    : 0x004E525C;
-        uint32_t tl_y = tl_focused ? THEME_TL_YELLOW : 0x004E525C;
-        uint32_t tl_g = tl_focused ? THEME_TL_GREEN  : 0x004E525C;
-        /* macOS-style: the ×/−/+ glyphs appear only while the pointer is over
-         * the cluster; at rest the discs are plain. */
-        int hov = tl_cluster_hover(win, s_cur_x, s_cur_y);
-        draw_traffic_light(back, btn_x, btn_cy, 7, tl_r, hov ? 1 : 0);
-        draw_traffic_light(back, btn_x + 22, btn_cy, 7, tl_y, hov ? 2 : 0);
-        draw_traffic_light(back, btn_x + 44, btn_cy, 7, tl_g, hov ? 3 : 0);
-
-        /* 7. Blit client area content with color keying (transparent pixels) */
-        {
-            int cx = bd, cy = bd + tb;
-            int dx = win->x + cx, dy = win->y + cy;
-            int cw = win->client_w, ch2 = win->client_h;
-            /* Clamp to backbuffer bounds once */
-            int sx0 = 0, sy0 = 0;
-            if (dx < 0) { sx0 = -dx; cw += dx; dx = 0; }
-            if (dy < 0) { sy0 = -dy; ch2 += dy; dy = 0; }
-            if (dx + cw > back->w) cw = back->w - dx;
-            if (dy + ch2 > back->h) ch2 = back->h - dy;
-            uint32_t key = win->priv ? C_TERM_BG : C_SHADOW;
-            for (int row = 0; row < ch2; row++) {
-                uint32_t *src_row = &src[(cy + sy0 + row) * win->surface.pitch + cx + sx0];
-                uint32_t *dst_row = &back->buf[(dy + row) * back->pitch + dx];
-                for (int col = 0; col < cw; col++) {
-                    if (src_row[col] != key)
-                        dst_row[col] = src_row[col];
-                }
-            }
-        }
-
-        /* 8. Recede unfocused windows with a subtle dim (macOS-style). */
-        if (!win->focused_window)
-            draw_blend_rect(back, win->x, win->y, total_w, total_h,
-                            0x00000000, 22);
-
-        /* 9. Round the 4 corners by restoring the saved background (desktop +
-         * shadow) outside the rounded arc — makes the square composite read as
-         * a rounded-rectangle window matching the rounded shadow. */
-        round_window_corner(back, win->x, win->y, total_w, total_h, rr, 0, corner_tl);
-        round_window_corner(back, win->x, win->y, total_w, total_h, rr, 1, corner_tr);
-        round_window_corner(back, win->x, win->y, total_w, total_h, rr, 2, corner_bl);
-        round_window_corner(back, win->x, win->y, total_w, total_h, rr, 3, corner_br);
-    } else if (!win->chromeless) {
-        /* Opaque blit for a chromed window — used for the window being dragged
-         * (frost/blur skipped for smoothness). Still round the corners so a
-         * drag doesn't square them off (the bug this branch fixes). */
-        int bd = GLYPH_BORDER_WIDTH;
-        int tb = GLYPH_TITLEBAR_HEIGHT;
-        int total_w = win->client_w + 2 * bd;
-        int total_h = win->client_h + tb + 2 * bd;
-        int rr = WIN_CORNER_R;
-
-        uint32_t corner_tl[WIN_CORNER_MAX * WIN_CORNER_MAX];
-        uint32_t corner_tr[WIN_CORNER_MAX * WIN_CORNER_MAX];
-        uint32_t corner_bl[WIN_CORNER_MAX * WIN_CORNER_MAX];
-        uint32_t corner_br[WIN_CORNER_MAX * WIN_CORNER_MAX];
-        save_corner_block(back, win->x,                win->y,                rr, corner_tl);
-        save_corner_block(back, win->x + total_w - rr, win->y,                rr, corner_tr);
-        save_corner_block(back, win->x,                win->y + total_h - rr, rr, corner_bl);
-        save_corner_block(back, win->x + total_w - rr, win->y + total_h - rr, rr, corner_br);
-
-        draw_blit(back, win->x, win->y, src, win->surf_w, win->surf_h);
-
-        round_window_corner(back, win->x, win->y, total_w, total_h, rr, 0, corner_tl);
-        round_window_corner(back, win->x, win->y, total_w, total_h, rr, 1, corner_tr);
-        round_window_corner(back, win->x, win->y, total_w, total_h, rr, 2, corner_bl);
-        round_window_corner(back, win->x, win->y, total_w, total_h, rr, 3, corner_br);
-    } else {
-        /* Normal opaque blit (chromeless windows) */
-        draw_blit(back, win->x, win->y, src,
-                  win->surf_w, win->surf_h);
-    }
+    focus(c, NULL);
 }
 
-/* Night Light: a warm cast applied to the final output (reduces green/blue).
- * Applied during the backbuffer→framebuffer flip so it tints everything once,
- * after compositing. */
-static inline uint32_t
-night_tint(uint32_t px)
+/* The on-top group is always a contiguous suffix, including after a raise. */
+static int first_ontop(compositor_t *c)
 {
-    uint32_t r = (px >> 16) & 0xFF;
-    uint32_t g = (px >> 8) & 0xFF;
-    uint32_t b = px & 0xFF;
-    g = (g * 236u) >> 8;   /* ~0.92 */
-    b = (b * 200u) >> 8;   /* ~0.78 */
-    return (px & 0xFF000000u) | (r << 16) | (g << 8) | b;
+    int i = c->nwindows;
+    while (i && c->windows[i - 1]->always_on_top) --i;
+    return i;
 }
 
-static void
-partial_flip(surface_t *fb, surface_t *back, glyph_rect_t r)
+int comp_add_window(compositor_t *c, glyph_window_t *w)
 {
-    int nl = glyph_theme_night_light();
-    /* Copy only the dirty rect from backbuffer to framebuffer */
-    for (int y = r.y; y < r.y + r.h && y < fb->h; y++) {
-        if (y < 0) continue;
-        int x0 = r.x < 0 ? 0 : r.x;
-        int x1 = r.x + r.w;
-        if (x1 > fb->w) x1 = fb->w;
-        int count = x1 - x0;
-        if (count <= 0) continue;
-        if (nl) {
-            uint32_t *d = &fb->buf[y * fb->pitch + x0];
-            uint32_t *s = &back->buf[y * back->pitch + x0];
-            for (int i = 0; i < count; i++)
-                d[i] = night_tint(s[i]);
-        } else {
-            memcpy(&fb->buf[y * fb->pitch + x0],
-                   &back->buf[y * back->pitch + x0],
-                   (unsigned)count * sizeof(uint32_t));
-        }
+    if (c->nwindows == MAX_WINDOWS || c->next_gid == UINT32_MAX) return 0;
+    int pos = w->always_on_top ? c->nwindows : first_ontop(c);
+    for (int i = c->nwindows; i > pos; --i)
+        c->windows[i] = c->windows[i - 1];
+    c->windows[pos] = w;
+    c->nwindows++;
+    w->gid = ++c->next_gid;
+    /* A proxy isn't part of the scene or the task list until its first
+     * frame. In particular, don't invalidate every backdrop at CREATE. */
+    if (!w->presented || !w->visible) return 1;
+    c->windows_changed = 1;
+    comp_damage_window(c,w);
+    if (focusable(w)) {
+        focus(c, w);
+        comp_start_open_anim(w);
     }
-}
-
-int
-comp_composite(compositor_t *c)
-{
-    s_cur_x = c->cursor_x;   /* for traffic-light hover in blit_window_to_back */
-    s_cur_y = c->cursor_y;
-    /* Dirty rects present now (added by event handlers this frame) are
-     * "external" w.r.t. window content: any of them overlapping a frosted
-     * window's footprint means the BACKDROP changed. Per-window content damage
-     * is appended by the loop below (index >= n_ext) and must NOT invalidate a
-     * window's own backdrop cache. Snapshot the boundary before collection. */
-    int n_ext = c->ndirty;
-
-    /* Collect dirty rects from windows */
-    for (int i = 0; i < c->nwindows; i++) {
-        glyph_window_t *win = c->windows[i];
-        if (!win->visible || !win->presented)
-            continue;
-        glyph_rect_t wr;
-        if (glyph_window_get_dirty_rect(win, &wr)) {
-            /* Convert window-local dirty rect to screen coords */
-            wr.x += win->x;
-            wr.y += win->y;
-            comp_add_dirty(c, wr);
-        }
-    }
-
-    /* Full redraw path (first frame, window raise, etc.) */
-    if (c->full_redraw) {
-        /* Whole backdrop is being repainted → every frosted panel cache is
-         * stale; panel_capture will recompute and refill on this frame. */
-        for (int i = 0; i < c->nwindows; i++)
-            c->windows[i]->blur_cache_valid = 0;
-
-        /* Desktop background — wallpaper or solid fill */
-        if (use_wallpaper_image(c)) {
-            if ((int)c->wallpaper.w == c->back.w &&
-                (int)c->wallpaper.h == c->back.h) {
-                /* Exact match — memcpy rows (pitch may differ from width) */
-                for (int y = 0; y < c->back.h; y++)
-                    memcpy(&c->back.buf[y * c->back.pitch],
-                           &c->wallpaper.pixels[y * c->back.w],
-                           (size_t)c->back.w * sizeof(uint32_t));
-            } else {
-                draw_blit_scaled(&c->back, 0, 0, c->back.w, c->back.h,
-                                 c->wallpaper.pixels,
-                                 (int)c->wallpaper.w, (int)c->wallpaper.h);
-            }
-        } else {
-            /* Vertical gradient backdrop (no wallpaper). */
-            for (int y = 0; y < c->back.h; y++) {
-                uint32_t col = desktop_bg_at(y, c->back.h);
-                uint32_t *row = &c->back.buf[y * c->back.pitch];
-                for (int x = 0; x < c->back.w; x++)
-                    row[x] = col;
-            }
-        }
-
-        /* Desktop decorations */
-        if (c->on_draw_desktop)
-            c->on_draw_desktop(&c->back, c->back.w, c->back.h);
-
-        /* Render and blit all windows */
-        for (int i = 0; i < c->nwindows; i++) {
-            glyph_window_t *win = c->windows[i];
-            if (!win->visible || !win->presented)
-                continue;
-            glyph_window_mark_all_dirty(win);
-            glyph_window_render(win);
-            blit_window_to_back(&c->back, win, 0, c->disable_software_blur);
-        }
-
-        /* Desktop selection box */
-        draw_selection_box(&c->back, c);
-
-        /* Overlay (frosted glass dock etc.) -- after windows, before flip */
-        if (c->on_draw_overlay)
-            c->on_draw_overlay(&c->back, c->back.w, c->back.h);
-
-        screenshot_draw_overlay(c);   /* PrintScreen flash + corner preview */
-
-        draw_dnd_ghost(c);
-
-        /* Full flip (warm-tinted when Night Light is on). */
-        if (glyph_theme_night_light()) {
-            for (int y = 0; y < c->fb.h; y++) {
-                uint32_t *d = &c->fb.buf[y * c->fb.pitch];
-                uint32_t *s = &c->back.buf[y * c->back.pitch];
-                for (int x = 0; x < c->fb.w; x++)
-                    d[x] = night_tint(s[x]);
-            }
-        } else {
-            memcpy(c->fb.buf, c->back.buf,
-                   (size_t)c->fb.pitch * (size_t)c->fb.h * sizeof(uint32_t));
-        }
-
-        c->full_redraw = 0;
-        c->ndirty = 0;
-        c->bg_rendered = 1;
-        return 1;
-    }
-
-    /* Skip if nothing dirty */
-    if (c->ndirty == 0)
-        return 0;
-
-    /* Decide which frosted windows can reuse their cached blur this frame
-     * (must run before glyph_window_render clears has_dirty, and while
-     * dirty_rects[0..n_ext) still holds only the external/backdrop dirties). */
-    comp_update_blur_validity(c, n_ext);
-
-    /* Process each dirty rect individually instead of unioning into one
-     * giant bounding box. This avoids redrawing the entire horizontal
-     * span between two small dirty regions on opposite sides. */
-    int saved_ndirty = c->ndirty;
-    glyph_rect_t saved_rects[MAX_DIRTY_RECTS];
-    for (int i = 0; i < saved_ndirty; i++)
-        saved_rects[i] = c->dirty_rects[i];
-
-    for (int ri = 0; ri < saved_ndirty; ri++) {
-        glyph_rect_t dr = saved_rects[ri];
-
-        /* Redraw background in this dirty rect */
-        if (use_wallpaper_image(c)) {
-            if ((int)c->wallpaper.w == c->back.w &&
-                (int)c->wallpaper.h == c->back.h) {
-                int dy0 = dr.y < 0 ? 0 : dr.y;
-                int dy1 = dr.y + dr.h;
-                if (dy1 > c->back.h) dy1 = c->back.h;
-                int x0 = dr.x < 0 ? 0 : dr.x;
-                int x1 = dr.x + dr.w;
-                if (x1 > c->back.w) x1 = c->back.w;
-                int count = x1 - x0;
-                if (count > 0) {
-                    for (int y = dy0; y < dy1; y++)
-                        memcpy(&c->back.buf[y * c->back.pitch + x0],
-                               &c->wallpaper.pixels[y * c->back.w + x0],
-                               (unsigned)count * sizeof(uint32_t));
-                }
-            } else {
-                draw_blit_scaled(&c->back, 0, 0, c->back.w, c->back.h,
-                                 c->wallpaper.pixels,
-                                 (int)c->wallpaper.w, (int)c->wallpaper.h);
-            }
-        } else {
-            int dy0 = dr.y < 0 ? 0 : dr.y;
-            int dy1 = dr.y + dr.h;
-            if (dy1 > c->back.h) dy1 = c->back.h;
-            int x0 = dr.x < 0 ? 0 : dr.x;
-            int x1 = dr.x + dr.w;
-            if (x1 > c->back.w) x1 = c->back.w;
-            for (int y = dy0; y < dy1; y++) {
-                uint32_t col = desktop_bg_at(y, c->back.h);
-                for (int x = x0; x < x1; x++)
-                    c->back.buf[y * c->back.pitch + x] = col;
-            }
-        }
-    }
-
-    /* Desktop decorations (once — not per-rect) */
-    if (c->on_draw_desktop)
-        c->on_draw_desktop(&c->back, c->back.w, c->back.h);
-
-    /* Render windows that overlap ANY dirty rect */
-    for (int i = 0; i < c->nwindows; i++) {
-        glyph_window_t *win = c->windows[i];
-        if (!win->visible || !win->presented)
-            continue;
-        glyph_rect_t wr = win_screen_rect(win);
-        int dominated = 0;
-        for (int ri = 0; ri < saved_ndirty; ri++) {
-            if (glyph_rect_intersects(wr, saved_rects[ri])) {
-                dominated = 1;
-                break;
-            }
-        }
-        if (!dominated)
-            continue;
-        glyph_window_render(win);
-        {
-            int mode = BLIT_FROST;
-            if (c->dragging)
-                mode = (win == c->drag_win) ? BLIT_OPAQUE : BLIT_FAST_FROST;
-            blit_window_to_back(&c->back, win, mode, c->disable_software_blur);
-        }
-    }
-
-    /* Overlay (frosted glass dock etc.) — once, after windows */
-    if (c->on_draw_overlay)
-        c->on_draw_overlay(&c->back, c->back.w, c->back.h);
-
-    draw_dnd_ghost(c);
-
-    /* Partial flip — per dirty rect */
-    for (int ri = 0; ri < saved_ndirty; ri++)
-        partial_flip(&c->fb, &c->back, saved_rects[ri]);
-
-    c->ndirty = 0;
     return 1;
 }
 
-/* ---- Drag-and-drop (compositor-brokered) ---- */
-
-#define DND_GHOST_H   24
-#define DND_GHOST_OFF 14   /* offset from cursor hotspot */
-
-static int dnd_ghost_w(compositor_t *c)
+void comp_remove_window(compositor_t *c, glyph_window_t *w)
 {
-    int tw;
-    if (g_font_ui) tw = font_text_width(g_font_ui, 14, c->dnd_label);
-    else           tw = (int)strlen(c->dnd_label) * FONT_W;
-    int w = tw + 18;
-    if (w > 220) w = 220;
-    if (w < 40)  w = 40;
-    return w;
+    int i = 0;
+    while (i < c->nwindows && c->windows[i] != w) ++i;
+    if (i == c->nwindows) return;
+    if (w->visible && w->presented) comp_damage_window(c,w);
+    /* Even an invisible slot can shift a previous pending change. */
+    if (c->ndirty && i < c->dirty_from) --c->dirty_from;
+    for (; i + 1 < c->nwindows; ++i)
+        c->windows[i] = c->windows[i + 1];
+    c->windows[--c->nwindows] = NULL;
+    if (c->focused == w) {
+        comp_cancel_frame(c);
+        switcher_cancel_quit(c);
+        c->focused = NULL; /* don't send focus events to a closing socket */
+        comp_focus_top(c);
+    }
+    if (c->last_tb_click_win == w) c->last_tb_click_win = NULL;
+    if (c->drag_win == w) {
+        if (c->dragging || c->snap != SNAP_NONE) c->repaint = 1;
+        if (c->resizing) c->preview_dirty = 1;
+        c->drag_win = NULL;
+        c->dragging = c->resizing = 0;
+        c->pressed = CONTROL_NONE;
+        c->snap = SNAP_NONE;
+    }
+    if (c->content_drag_win == w) c->content_drag_win = NULL;
+    if (c->dnd_source == w) {
+        c->repaint = 1;
+        c->dnd_active = 0;
+        c->dnd_source = c->dnd_over = NULL;
+    }
+    if (c->dnd_over == w) c->dnd_over = NULL;
+    glyph_window_destroy(w);
+    c->windows_changed = 1;
 }
 
-static glyph_rect_t dnd_ghost_rect_at(compositor_t *c, int cx, int cy)
+void comp_raise_window(compositor_t *c, glyph_window_t *w)
 {
-    glyph_rect_t r = { cx + DND_GHOST_OFF, cy + DND_GHOST_OFF,
-                       dnd_ghost_w(c) + 2, DND_GHOST_H + 2 };
-    return r;
+    if (!focusable(w)) return;
+    int i = 0;
+    while (i < c->nwindows && c->windows[i] != w) ++i;
+    if (i == c->nwindows) return;
+    focus(c, w);
+    int top = w->always_on_top ? c->nwindows - 1 : first_ontop(c) - 1;
+    if (i == top) return;
+    comp_damage_window(c,w);
+    for (; i < top; ++i) c->windows[i] = c->windows[i + 1];
+    c->windows[top] = w;
+    c->windows_changed = 1;
 }
 
-/* Draw the drag ghost into the back buffer (called from comp_composite
- * after windows + overlay, before the flip). */
-static void draw_dnd_ghost(compositor_t *c)
+glyph_window_t *comp_window_at(compositor_t *c, int x, int y)
 {
-    if (!c->dnd_active) return;
-    int gx = c->cursor_x + DND_GHOST_OFF;
-    int gy = c->cursor_y + DND_GHOST_OFF;
-    int gw = dnd_ghost_w(c);
-    draw_blend_rounded_rect(&c->back, gx, gy, gw, DND_GHOST_H, 6,
-                            THEME_ACCENT, 200);
-    if (g_font_ui)
-        font_draw_text(&c->back, g_font_ui, 14, gx + 9, gy + 4,
-                       c->dnd_label, 0x00FFFFFF);
-    else
-        draw_text_t(&c->back, gx + 9, gy + 2, c->dnd_label, 0x00FFFFFF);
-}
-
-/* Resolve the DnD target under the pointer: proxy windows only (they
- * have priv set and tag < 0 — the dropdown terminal has tag >= 0). */
-static glyph_window_t *dnd_target_at(compositor_t *c, int x, int y)
-{
-    glyph_window_t *win = comp_window_at(c, x, y);
-    if (win && win->priv && win->tag < 0)
-        return win;
+    for (int i = c->nwindows - 1; i >= 0; --i) {
+        glyph_window_t *w = c->windows[i];
+        if (w->visible && w->presented && x >= w->x && x < w->x + w->surf_w &&
+            y >= w->y && y < w->y + w->surf_h) {
+            /* A toast grows the panel's backing rectangle. Its unpainted
+             * margins are not panels and must not steal clicks. */
+            if (w->chromeless && w->blit_src && !w->on_key &&
+                w->blit_src[(y-w->y)*w->surface.pitch+x-w->x] == C_PANEL_CLEAR)
+                continue;
+            return w;
+        }
+    }
     return NULL;
 }
 
-void
-comp_dnd_start(compositor_t *c, glyph_window_t *src, uint8_t op,
-               const char *label, const char *path)
+/* Panels are never keyboard targets. Use a negative focus event to
+ * dismiss expanded top panels without taking focus from the document. */
+int comp_dismiss_panel(compositor_t *c, glyph_window_t *except)
 {
-    /* The press that began the gesture must still be held; a DRAG_START
-     * arriving after release is stale — drop it. */
-    if (!(c->prev_buttons & 1)) return;
-    c->dnd_active = 1;
-    c->dnd_op     = op;
-    c->dnd_source = src;
-    c->dnd_over   = NULL;
-    snprintf(c->dnd_label, sizeof(c->dnd_label), "%s",
-             (label && label[0]) ? label : "1 item");
-    snprintf(c->dnd_path, sizeof(c->dnd_path), "%s", path ? path : "");
-    /* Compositor owns the gesture now — stop routing content-drag moves
-     * back to the source window. */
-    c->content_drag_win = NULL;
-    comp_add_dirty(c, dnd_ghost_rect_at(c, c->cursor_x, c->cursor_y));
-}
-
-/* ---- Mouse handling ---- */
-
-/* Hit-test the close button (red circle in titlebar) */
-static int
-hit_close_button(glyph_window_t *win, int mx, int my)
-{
-    /* Circle center: same as render_chrome btn_x + BTN_RADIUS */
-    int cx = win->x + GLYPH_BORDER_WIDTH + 8 + 7;
-    int cy = win->y + (GLYPH_TITLEBAR_HEIGHT + GLYPH_BORDER_WIDTH) / 2;
-    int dx = mx - cx, dy = my - cy;
-    return dx * dx + dy * dy <= 10 * 10;
-}
-
-/* Hit-test the green (maximize) traffic light — third circle, 22px spacing
- * after the red one (see render_chrome: btn_x + 44). */
-static int
-hit_maximize_button(glyph_window_t *win, int mx, int my)
-{
-    int cx = win->x + GLYPH_BORDER_WIDTH + 8 + 7 + 44;
-    int cy = win->y + (GLYPH_TITLEBAR_HEIGHT + GLYPH_BORDER_WIDTH) / 2;
-    int dx = mx - cx, dy = my - cy;
-    return dx * dx + dy * dy <= 10 * 10;
-}
-
-/* Hit-test the yellow (minimize) traffic light — middle circle, +22 from red. */
-static int
-hit_minimize_button(glyph_window_t *win, int mx, int my)
-{
-    int cx = win->x + GLYPH_BORDER_WIDTH + 8 + 7 + 22;
-    int cy = win->y + (GLYPH_TITLEBAR_HEIGHT + GLYPH_BORDER_WIDTH) / 2;
-    int dx = mx - cx, dy = my - cy;
-    return dx * dx + dy * dy <= 10 * 10;
-}
-
-/* Minimize a window to the dock: hide it (clear visible so every composite/
- * hit-test skip catches it) but keep it alive; `minimized` tags it for the dock.
- * Refocuses the topmost remaining app window. */
-void
-comp_minimize_window(compositor_t *c, glyph_window_t *win)
-{
-    if (!win || win->minimized || win->chromeless)
-        return;
-    win->minimized = 1;
-    win->visible = 0;
-    if (c->focused == win) {
-        win->focused_window = 0;
-        c->focused = NULL;
-        for (int i = c->nwindows - 1; i >= 0; i--) {
-            glyph_window_t *w = c->windows[i];
-            if (w->visible && !w->minimized && !w->chromeless) {
-                c->focused = w;
-                w->focused_window = 1;
-                break;
-            }
-        }
-    }
-    c->windows_changed = 1;
-    c->full_redraw = 1;
-}
-
-/* Restore + raise + focus the window with this global id (dock click). */
-void
-comp_activate_window(compositor_t *c, unsigned gid)
-{
-    for (int i = 0; i < c->nwindows; i++) {
+    int dismissed = 0;
+    for (int i = 0; i < c->nwindows; ++i) {
         glyph_window_t *w = c->windows[i];
-        if (w->gid != gid)
-            continue;
-        w->minimized = 0;
-        w->visible = 1;
-        if (c->focused && c->focused != w)
-            c->focused->focused_window = 0;
-        c->focused = w;
-        w->focused_window = 1;
+        if (w != except && w->visible && w->presented && w->chromeless &&
+            !w->on_key && w->y == BAR_MARGIN_TOP && w->surf_h > TOPBAR_HEIGHT) {
+            lumen_proxy_notify_focus(w, 0);
+            dismissed = 1;
+        }
+    }
+    return dismissed;
+}
+
+void comp_minimize_window(compositor_t *c, glyph_window_t *w)
+{
+    if (!w || w->minimized || w->chromeless) return;
+    w->minimized = 1;
+    w->visible = w->anim = 0;
+    if (c->focused == w) comp_focus_top(c);
+    c->windows_changed = 1;
+    comp_damage_window(c,w);
+}
+
+void comp_activate_window(compositor_t *c, unsigned gid)
+{
+    for (int i = 0; i < c->nwindows; ++i) {
+        glyph_window_t *w = c->windows[i];
+        if (w->gid != gid || w->chromeless || !w->presented) continue;
+        int switching = !w->minimized && w != c->focused;
+        if (w->minimized) {
+            w->minimized = 0;
+            w->visible = 1;
+            c->windows_changed = 1;
+            comp_damage_window(c,w);
+            comp_start_open_anim(w);
+        }
         comp_raise_window(c, w);
-        glyph_window_mark_all_dirty(w);
-        c->windows_changed = 1;
-        c->full_redraw = 1;
+        if (switching && c->focused == w) comp_start_focus_anim(c);
         return;
     }
 }
 
-/* Maximize a resizable window to the work area, or restore prior geometry.
- * Position is set immediately; the client re-renders at the new size via the
- * resize round-trip (lumen_proxy_request_resize → EV_RESIZED). */
-void
-comp_toggle_maximize(compositor_t *c, glyph_window_t *win)
+/* The preview, actual resize request and default placement share a work area.
+ * Give the right tile any odd pixel so two snapped windows meet exactly. */
+glyph_rect_t comp_snap_rect(compositor_t *c, enum snap_edge edge)
 {
-    if (!win || !win->resizable) return;
-    int bd = GLYPH_BORDER_WIDTH, tb = GLYPH_TITLEBAR_HEIGHT;
-
-    if (!win->maximized) {
-        win->restore_x  = win->x;         win->restore_y  = win->y;
-        win->restore_cw = win->client_w;  win->restore_ch = win->client_h;
-        int work_h = c->fb.h - WORK_TOP_RESERVE - WORK_BOTTOM_RESERVE;
-        win->x = 0;
-        win->y = WORK_TOP_RESERVE;
-        win->maximized = 1;
-        lumen_proxy_request_resize(win, c->fb.w - 2 * bd, work_h - tb - 2 * bd);
-    } else {
-        win->x = win->restore_x;
-        win->y = win->restore_y;
-        win->maximized = 0;
-        lumen_proxy_request_resize(win, win->restore_cw, win->restore_ch);
+    glyph_rect_t r = { 0, TOPBAR_HEIGHT, c->fb.w,
+                       c->fb.h - TOPBAR_HEIGHT - WORK_BOTTOM_RESERVE };
+    if (edge == SNAP_RIGHT) {
+        r.x = r.w / 2;
+        r.w -= r.x;
+    } else if (edge == SNAP_LEFT) {
+        r.w /= 2;
     }
-    for (int i = 0; i < c->nwindows; i++)
-        glyph_window_mark_all_dirty(c->windows[i]);
+    return r;
+}
+
+/* Approximate density from the mode, not physical DPI. Aim for about
+ * 720 logical lines, keeping at least 800 logical pixels across and
+ * preserving the familiar 1x layout through 1280x800. Cap at 3x for 4K. */
+int comp_scale_quarters(int width, int height)
+{
+    int scale = height < 900 ? 4 : (height + 60) / 180;
+    if (scale > width / 200) scale = width / 200;
+    return clamp(scale, 4, 12);
+}
+
+int comp_ui_width(compositor_t *c)
+{
+    int scale = comp_scale_quarters(c->fb.w, c->fb.h);
+    return (c->fb.w * 4 + scale / 2) / scale;
+}
+
+/* Prefer the display scale, then fit proportionally rather than falling
+ * back a whole step for a few missing rows. Only compact a layout when
+ * even 1x cannot fit. These are actual raster sizes, not scaled blits. */
+void comp_adapt_size(compositor_t *c, int *width, int *height)
+{
+    glyph_rect_t area = comp_snap_rect(c, SNAP_TOP);
+    int w = area.w - FRAME_W, h = area.h - FRAME_H;
+    if (w <= 0 || h <= 0) return;
+    int cw = clamp(*width, 1, w), ch = clamp(*height, 1, h);
+    if (*width == cw && *height == ch) {
+        int scale = comp_scale_quarters(c->fb.w, c->fb.h);
+        int fit = clamp(cw * scale / 4, cw, w);
+        if ((int64_t)fit * ch > (int64_t)h * cw)
+            fit = (int)((int64_t)h * cw / ch);
+        ch = (int)(((int64_t)fit * ch + cw - 1) / cw);
+        cw = fit;
+    }
+    *width = cw;
+    *height = ch;
+}
+
+void comp_place_window(compositor_t *c, glyph_window_t *w)
+{
+    glyph_rect_t area = comp_snap_rect(c, SNAP_TOP);
+    int dx = area.w - w->surf_w, dy = area.h - w->surf_h;
+    w->x = dx / 2;
+    w->y = area.y + (dy > 0 ? dy / 2 : 0);
+    /* Cascade only colliding titlebars. Keep the first window centered. */
+    for (int tries = 0; tries < c->nwindows; ++tries) {
+        int i;
+        for (i = 0; i < c->nwindows; ++i) {
+            glyph_window_t *v = c->windows[i];
+            if (!v->chromeless && v->visible && abs(w->x - v->x) < 24 &&
+                abs(w->y - v->y) < GLYPH_TITLEBAR_HEIGHT) break;
+        }
+        if (i == c->nwindows || dx < 32 || dy < 32) break;
+        w->x = (w->x + 32) % (dx + 1);
+        w->y = area.y + (w->y - area.y + 32) % (dy + 1);
+    }
+}
+
+void comp_snap_window(compositor_t *c, glyph_window_t *w, enum snap_edge edge)
+{
+    if (!w || !w->resizable || edge == SNAP_NONE) return;
+    glyph_rect_t r = comp_snap_rect(c, edge);
+    int cw = r.w - FRAME_W;
+    int ch = r.h - FRAME_H;
+    if (cw < 64 || ch < 48) return;
+    if (!w->restore_cw) {
+        w->restore_x = w->x;
+        w->restore_y = w->y;
+        w->restore_cw = w->client_w;
+        w->restore_ch = w->client_h;
+    }
+    w->maximized = edge == SNAP_TOP;
+    w->x = r.x;
+    w->y = r.y;
+    lumen_proxy_request_resize(w, cw, ch);
     c->full_redraw = 1;
 }
 
-/* Snap a resizable window to a screen edge. edge: 0=left half, 1=right half,
- * 2=top→maximize. Left/right fill the work-area height; snapping clears the
- * maximized flag (it's a distinct tiled state) but still stores restore geom. */
-void
-comp_snap_window(compositor_t *c, glyph_window_t *win, int edge)
+static void restore_window(compositor_t *c, glyph_window_t *w)
 {
-    if (!win || !win->resizable) return;
-    if (edge == 2) { if (!win->maximized) comp_toggle_maximize(c, win); return; }
-
-    int bd = GLYPH_BORDER_WIDTH, tb = GLYPH_TITLEBAR_HEIGHT;
-    if (!win->maximized) {   /* remember pre-snap geometry (once) */
-        win->restore_x  = win->x;         win->restore_y  = win->y;
-        win->restore_cw = win->client_w;  win->restore_ch = win->client_h;
-    }
-    win->maximized = 0;
-    int work_h = c->fb.h - WORK_TOP_RESERVE - WORK_BOTTOM_RESERVE;
-    int half_w = c->fb.w / 2;
-    win->x = (edge == 1) ? half_w : 0;
-    win->y = WORK_TOP_RESERVE;
-    lumen_proxy_request_resize(win, half_w - 2 * bd, work_h - tb - 2 * bd);
-    for (int i = 0; i < c->nwindows; i++)
-        glyph_window_mark_all_dirty(c->windows[i]);
+    w->x = w->restore_x;
+    w->y = w->restore_y;
+    w->maximized = 0;
+    lumen_proxy_request_resize(w, w->restore_cw, w->restore_ch);
+    w->restore_cw = 0;
     c->full_redraw = 1;
 }
 
-/* Hit-test the titlebar area of a glyph window */
-static int
-hit_titlebar(glyph_window_t *win, int mx, int my)
+void comp_toggle_maximize(compositor_t *c, glyph_window_t *w)
 {
-    int tb_x = win->x + GLYPH_BORDER_WIDTH;
-    int tb_y = win->y + GLYPH_BORDER_WIDTH;
-    int tb_w = win->client_w;
-    int tb_h = GLYPH_TITLEBAR_HEIGHT;
-    return mx >= tb_x && mx < tb_x + tb_w &&
-           my >= tb_y && my < tb_y + tb_h;
+    if (!w || !w->resizable) return;
+    if (w->maximized) restore_window(c,w);
+    else comp_snap_window(c,w,SNAP_TOP);
 }
 
-void
-comp_handle_mouse(compositor_t *c, uint8_t buttons, int16_t dx, int16_t dy,
-                  int16_t scroll)
+/* Stack order changes on each raise. Walk the creation IDs instead, so
+ * repeated Next reaches a third window and Previous undoes Next. */
+static void cycle_window(compositor_t *c, int forward)
 {
-    int left = buttons & 1;
-    int prev_left = c->prev_buttons & 1;
-    int old_cx = c->cursor_x;
-    int old_cy = c->cursor_y;
-
-    /* Update cursor position with the user's pointer-speed multiplier
-     * (percent; 150 = the historical 1.5x). Refreshed once/sec via prefs. */
-    int spd = glyph_theme_pointer_speed();
-    if (spd < 50)  spd = 50;
-    if (spd > 400) spd = 400;
-    c->cursor_x += (int)dx * spd / 100;
-    c->cursor_y += (int)dy * spd / 100;
-    if (c->cursor_x < 0) c->cursor_x = 0;
-    if (c->cursor_y < 0) c->cursor_y = 0;
-    if (c->cursor_x >= c->fb.w) c->cursor_x = c->fb.w - 1;
-    if (c->cursor_y >= c->fb.h) c->cursor_y = c->fb.h - 1;
-
-    /* If cursor moved, add old and new cursor rects as dirty */
-    if (c->cursor_x != old_cx || c->cursor_y != old_cy) {
-        glyph_rect_t old_r = { old_cx, old_cy, GLYPH_CURSOR_W, GLYPH_CURSOR_H };
-        glyph_rect_t new_r = { c->cursor_x, c->cursor_y, GLYPH_CURSOR_W, GLYPH_CURSOR_H };
-        comp_add_dirty(c, old_r);
-        comp_add_dirty(c, new_r);
-        /* Traffic-light hover changed for a window? Redraw its titlebar so the
-         * ×/−/+ glyphs appear/disappear. */
-        for (int i = 0; i < c->nwindows; i++) {
-            glyph_window_t *win = c->windows[i];
-            if (!win->visible || !win->presented || win->chromeless)
-                continue;
-            if (tl_cluster_hover(win, old_cx, old_cy) !=
-                tl_cluster_hover(win, c->cursor_x, c->cursor_y)) {
-                glyph_rect_t tr = { win->x, win->y, win->surf_w,
-                    GLYPH_TITLEBAR_HEIGHT + GLYPH_BORDER_WIDTH + 2 };
-                comp_add_dirty(c, tr);
-            }
+    glyph_window_t *from = c->focused, *next = NULL;
+    unsigned best = 0;
+    for (int i = 0; i < c->nwindows; ++i) {
+        glyph_window_t *w = c->windows[i];
+        if (w == from || w->chromeless || !focusable(w)) continue;
+        unsigned distance = forward ? w->gid - from->gid : from->gid - w->gid;
+        if (!next || distance < best) {
+            next = w;
+            best = distance;
         }
     }
+    if (next) comp_activate_window(c, next->gid);
+}
 
-    /* Wheel: deliver to the window under the cursor, independent of buttons
-     * or movement. Proxy windows (tag < 0) get on_mouse_wheel with the
-     * cursor position; the dropdown terminal (tag >= 0) uses its position-
-     * less on_scroll for scrollback. Not blocked by DnD (you can't scroll
-     * mid-drag anyway — no wheel arrives then). */
-    if (scroll != 0 && !c->dnd_active) {
-        /* Natural scrolling inverts wheel direction (content follows fingers).
-         * Setting is refreshed once/second from the clock tick. */
-        if (glyph_theme_natural_scroll())
-            scroll = -scroll;
-        glyph_window_t *ww = comp_window_at(c, c->cursor_x, c->cursor_y);
-        if (ww && ww->tag < 0 && ww->on_mouse_wheel)
-            ww->on_mouse_wheel(ww, c->cursor_x - ww->x, c->cursor_y - ww->y,
-                               scroll);
-        else if (ww && ww->tag >= 0 && ww->on_scroll)
-            ww->on_scroll(ww, scroll > 0 ? 1 : -1);
+/* Keep a frame inside the work area. If a legacy client is larger than
+ * the work area, let the user pan between its two edges instead. */
+static int adjust_axis(int pos, int origin, int room)
+{
+    return room >= 0 ? clamp(pos, origin, origin + room)
+                     : clamp(pos, origin + room, origin);
+}
+
+static void position_frame(compositor_t *c, glyph_rect_t *r)
+{
+    glyph_rect_t area = comp_snap_rect(c, SNAP_TOP);
+    r->x = adjust_axis(r->x, area.x, area.w - r->w);
+    r->y = adjust_axis(r->y, area.y, area.h - r->h);
+}
+
+static void resize_frame(compositor_t *c, glyph_window_t *w, glyph_rect_t *r)
+{
+    glyph_rect_t area = comp_snap_rect(c, SNAP_TOP);
+    /* Don't enlarge a small client just because its grip was pressed. */
+    int min_w = clamp(w->surf_w, 1, MIN_CLIENT_W + FRAME_W);
+    int min_h = clamp(w->surf_h, 1, MIN_CLIENT_H + FRAME_H);
+    int max_w = clamp(area.w - r->x, min_w, area.w);
+    int max_h = clamp(area.y + area.h - r->y, min_h, area.h);
+    r->w = clamp(r->w, min_w, max_w);
+    r->h = clamp(r->h, min_h, max_h);
+}
+
+void comp_cancel_frame(compositor_t *c)
+{
+    if (!c->frame) return;
+    c->frame = FRAME_NONE;
+    c->preview_dirty = 1;
+}
+
+static void begin_frame(compositor_t *c, glyph_window_t *w, enum frame_mode mode)
+{
+    glyph_rect_t r = {w->x,w->y,w->surf_w,w->surf_h};
+    /* Moving a tile previews its saved floating frame. No changes to the
+     * live window or its restore history until the user accepts. */
+    if (mode == FRAME_MOVE && w->restore_cw)
+        r = (glyph_rect_t){w->restore_x,w->restore_y,
+                          w->restore_cw + FRAME_W,w->restore_ch + FRAME_H};
+    position_frame(c, &r);
+    if (mode == FRAME_RESIZE) {
+        resize_frame(c, w, &r);
+        position_frame(c, &r);
     }
+    c->frame = mode;
+    c->fine = 0;
+    c->preview = r;
+    c->preview_dirty = 1;
+    c->last_tb_click_win = NULL;
+}
 
-    /* Drag-and-drop in progress: ghost follows the cursor; the proxy
-     * window under the pointer gets DRAG_OVER/DRAG_LEAVE, and the one
-     * under it at release gets the DROP with the path payload. */
-    if (c->dnd_active && left) {
-        if (c->cursor_x != old_cx || c->cursor_y != old_cy) {
-            comp_add_dirty(c, dnd_ghost_rect_at(c, old_cx, old_cy));
-            comp_add_dirty(c, dnd_ghost_rect_at(c, c->cursor_x, c->cursor_y));
+static void apply_frame(compositor_t *c, glyph_window_t *w, glyph_rect_t r)
+{
+    int resize = r.w != w->surf_w || r.h != w->surf_h;
+    /* A tile request can still be in flight when a move restores its
+     * floating frame. Supersede it even if the old buffer still fits. */
+    if (w->restore_cw && r.w == w->restore_cw + FRAME_W && r.h == w->restore_ch + FRAME_H)
+        resize = 1;
+    int moved = r.x != w->x || r.y != w->y;
+    if (!moved && !resize) return;
+    int repaint = moved || w->maximized;
+    if (repaint) comp_damage_window(c,w);
+    w->x = r.x;
+    w->y = r.y;
+    w->maximized = w->restore_cw = 0;
+    if (moved) comp_damage_window(c,w);
+    if (resize) lumen_proxy_request_resize(w,r.w - FRAME_W,r.h - FRAME_H);
+}
+
+int comp_frame_step(compositor_t *c)
+{
+    return c->fine ? 1 : 4 * comp_scale_quarters(c->fb.w,c->fb.h);
+}
+
+int comp_frame_key(compositor_t *c, unsigned char key)
+{
+    if (!c->frame) return 0;
+    glyph_window_t *w = c->focused;
+    glyph_rect_t r = c->preview;
+    if (key == 27 || key == '\r' || key == '\n') {
+        comp_cancel_frame(c);
+        if (key != 27) apply_frame(c, w, r);
+    } else if (key == ' ') {
+        c->fine = !c->fine;
+        c->preview_dirty = 1;
+    } else if (key == '\t' && w->resizable) {
+        c->frame = c->frame == FRAME_MOVE ? FRAME_RESIZE : FRAME_MOVE;
+        c->preview_dirty = 1;
+    } else if (key >= 0xf1 && key <= 0xf4) {
+        int step = comp_frame_step(c);
+        int dx = key == 0xf3 ? step : key == 0xf4 ? -step : 0;
+        int dy = key == 0xf2 ? step : key == 0xf1 ? -step : 0;
+        if (c->frame == FRAME_MOVE) {
+            r.x += dx;
+            r.y += dy;
+            position_frame(c, &r);
+        } else {
+            r.w += dx;
+            r.h += dy;
+            resize_frame(c, w, &r);
+            position_frame(c, &r);
         }
-        glyph_window_t *over = dnd_target_at(c, c->cursor_x, c->cursor_y);
-        if (over != c->dnd_over) {
-            if (c->dnd_over)
-                lumen_proxy_send_drag_leave(c->dnd_over);
-            c->dnd_over = over;
+        if (r.x != c->preview.x || r.y != c->preview.y ||
+            r.w != c->preview.w || r.h != c->preview.h) {
+            c->preview = r;
+            c->preview_dirty = 1;
         }
-        if (over)
-            lumen_proxy_send_drag_over(over, c->cursor_x - over->x,
-                                       c->cursor_y - over->y, c->dnd_op);
-        c->prev_buttons = buttons;
-        return;
     }
+    return 1; /* never type into a document behind the outline */
+}
 
-    /* Drag-and-drop released */
-    if (c->dnd_active && !left) {
-        glyph_window_t *over = dnd_target_at(c, c->cursor_x, c->cursor_y);
-        if (over)
-            lumen_proxy_send_drop(over, c->cursor_x - over->x,
-                                  c->cursor_y - over->y,
-                                  c->dnd_op, c->dnd_path);
-        c->dnd_active = 0;
-        c->dnd_source = NULL;
-        c->dnd_over   = NULL;
-        c->full_redraw = 1;   /* erase the ghost wherever it was */
-        c->prev_buttons = buttons;
-        return;
-    }
-
-    /* Hover MOVE for proxy windows: external clients (dock highlight,
-     * file manager menu hover) need cursor motion even with no button
-     * held. Forward no-button moves to the proxy under the cursor. */
-    if (!left && !c->dragging && !c->selecting && !c->content_drag_win &&
-        (c->cursor_x != old_cx || c->cursor_y != old_cy)) {
-        glyph_window_t *hw = comp_window_at(c, c->cursor_x, c->cursor_y);
-        /* tag < 0 distinguishes proxy windows from the dropdown terminal
-         * (tag = PTY fd >= 0), whose on_mouse_move extends the text
-         * selection and must only fire while the button is held. */
-        if (hw && hw->on_mouse_move && hw->priv && hw->tag < 0)
-            hw->on_mouse_move(hw, c->cursor_x - hw->x, c->cursor_y - hw->y);
-    }
-
-    /* Desktop selection in progress */
-    if (c->selecting && left) {
-        glyph_rect_t old_sel = {
-            c->sel_x0 < c->sel_x1 ? c->sel_x0 : c->sel_x1,
-            c->sel_y0 < c->sel_y1 ? c->sel_y0 : c->sel_y1,
-            abs(c->sel_x1 - c->sel_x0) + 1,
-            abs(c->sel_y1 - c->sel_y0) + 1
-        };
-        c->sel_x1 = c->cursor_x;
-        c->sel_y1 = c->cursor_y;
-        glyph_rect_t new_sel = {
-            c->sel_x0 < c->sel_x1 ? c->sel_x0 : c->sel_x1,
-            c->sel_y0 < c->sel_y1 ? c->sel_y0 : c->sel_y1,
-            abs(c->sel_x1 - c->sel_x0) + 1,
-            abs(c->sel_y1 - c->sel_y0) + 1
-        };
-        comp_add_dirty(c, old_sel);
-        comp_add_dirty(c, new_sel);
-        c->prev_buttons = buttons;
-        return;
-    }
-
-    /* Desktop selection released */
-    if (c->selecting && !left) {
-        glyph_rect_t sel_r = {
-            c->sel_x0 < c->sel_x1 ? c->sel_x0 : c->sel_x1,
-            c->sel_y0 < c->sel_y1 ? c->sel_y0 : c->sel_y1,
-            abs(c->sel_x1 - c->sel_x0) + 1,
-            abs(c->sel_y1 - c->sel_y0) + 1
-        };
-        comp_add_dirty(c, sel_r);
-        c->selecting = 0;
-        c->prev_buttons = buttons;
-        return;
-    }
-
-    /* Content drag in progress (mouse selection in client area) */
-    if (c->content_drag_win && left) {
-        int local_x = c->cursor_x - c->content_drag_win->x;
-        int local_y = c->cursor_y - c->content_drag_win->y;
-        if (c->content_drag_win->on_mouse_move)
-            c->content_drag_win->on_mouse_move(c->content_drag_win, local_x, local_y);
-        c->prev_buttons = buttons;
-        return;
-    }
-
-    /* Content drag released */
-    if (c->content_drag_win && !left) {
-        int local_x = c->cursor_x - c->content_drag_win->x;
-        int local_y = c->cursor_y - c->content_drag_win->y;
-        if (c->content_drag_win->on_mouse_up)
-            c->content_drag_win->on_mouse_up(c->content_drag_win, local_x, local_y);
-        c->content_drag_win = NULL;
-        c->prev_buttons = buttons;
-        return;
-    }
-
-    /* Titlebar drag in progress */
-    if (c->dragging && left) {
-        if (c->drag_win) {
-            glyph_rect_t old_r = win_screen_rect(c->drag_win);
-            c->drag_win->x = c->cursor_x - c->drag_dx;
-            c->drag_win->y = c->cursor_y - c->drag_dy;
-            /* Don't let a window slide up under the top bar — clamp its top
-             * edge to just below it. */
-            if (c->drag_win->y < WORK_TOP_RESERVE)
-                c->drag_win->y = WORK_TOP_RESERVE;
-            glyph_rect_t new_r = win_screen_rect(c->drag_win);
-            comp_add_dirty(c, old_r);
-            comp_add_dirty(c, new_r);
-            glyph_window_mark_all_dirty(c->drag_win);
+int comp_arrange_key(compositor_t *c, char key)
+{
+    glyph_window_t *w = c->focused;
+    if (!w || w->chromeless || w->tag >= 0 || c->drag_win || c->content_drag_win || c->dnd_active ||
+        c->selecting || switcher_active() || c->confirmed) return 0;
+    if (!w->resizable && (key == 'r' || (key >= '1' && key <= '3'))) return 0;
+    switch (key) {
+    case 'n': case 'p': cycle_window(c, key == 'n'); break;
+    case 'g': begin_frame(c, w, FRAME_MOVE); break;
+    case 'r': begin_frame(c, w, FRAME_RESIZE); break;
+    case 'm': comp_minimize_window(c,w); break;
+    case '1': comp_snap_window(c,w,SNAP_LEFT); break;
+    case '2': comp_snap_window(c,w,SNAP_RIGHT); break;
+    case '3': comp_toggle_maximize(c,w); break;
+    case '0':
+        if (w->restore_cw) restore_window(c,w);
+        else {
+            glyph_rect_t area = comp_snap_rect(c,SNAP_TOP);
+            int dy = area.h - w->surf_h;
+            apply_frame(c,w,(glyph_rect_t){(area.w-w->surf_w)/2,
+                        area.y + (dy > 0 ? dy/2 : 0),w->surf_w,w->surf_h});
         }
-        c->prev_buttons = buttons;
-        return;
+        break;
+    default: return 0;
     }
+    return 1;
+}
 
-    /* Titlebar drag released — snap to a screen edge, else restore full frost */
-    if (c->dragging && !left) {
-        glyph_window_t *dw = c->drag_win;
+/* Keep one capture owner. Outline the proposed size while dragging, then
+ * commit once instead of flooding a client with shared buffer exchanges. */
+int comp_grip_at(glyph_window_t *w, int x, int y)
+{
+    if (!w || !w->resizable || w->chromeless || w->maximized) return 0;
+    int dx = w->x + w->surf_w - x, dy = w->y + w->surf_h - y;
+    return dx > 0 && dy > 0 && dx+dy <= GRIP+3;
+}
+
+static void size_window(compositor_t *c, int left)
+{
+    glyph_window_t *w = c->drag_win;
+    glyph_rect_t r = {w->x,w->y,c->cursor_x+c->drag_dx-w->x,c->cursor_y+c->drag_dy-w->y};
+    resize_frame(c, w, &r);
+    c->preview = r;
+    c->preview_dirty = 1;
+    if (left) return;
+    c->resizing = 0;
+    c->drag_win = NULL;
+    apply_frame(c, w, r);
+}
+
+/* Start a drag only after real movement. A click near the top edge must
+ * never maximize; a snapped window comes away at its original size. */
+static void move_window(compositor_t *c, int left)
+{
+    glyph_window_t *w = c->drag_win;
+    int x = c->cursor_x, y = c->cursor_y;
+    if (!c->dragging && (abs(x - c->last_tb_click_x) > 3 ||
+                         abs(y - c->last_tb_click_y) > 3)) {
+        c->dragging = 1;
+        c->last_tb_click_win = NULL;
+        if (w->restore_cw) {
+            c->drag_dx = c->drag_dx * w->restore_cw / w->surf_w;
+            lumen_proxy_request_resize(w, w->restore_cw, w->restore_ch);
+            w->maximized = 0;
+        } else if (w->resizable) {
+            /* Capture the floating geometry before moving. Retain it across
+             * tiled-to-tiled drags even if the client hasn't resized yet. */
+            w->restore_x = w->x;
+            w->restore_y = w->y;
+            w->restore_cw = w->client_w;
+            w->restore_ch = w->client_h;
+        }
+    }
+    if (c->dragging) {
+        comp_damage_window(c,w);
+        if (c->snap != SNAP_NONE) comp_add_dirty(c, comp_snap_rect(c, c->snap));
+        int grip = w->surf_w < 80 ? w->surf_w : 80;
+        w->x = clamp(x - c->drag_dx, grip - w->surf_w, c->fb.w - grip);
+        w->y = clamp(y - c->drag_dy, TOPBAR_HEIGHT,
+                     c->fb.h - GLYPH_TITLEBAR_HEIGHT - WORK_BOTTOM_RESERVE);
+        c->snap = SNAP_NONE;
+        if (w->resizable) {
+            if (y <= TOPBAR_HEIGHT) c->snap = SNAP_TOP;
+            else if (x <= SNAP_EDGE_PX) c->snap = SNAP_LEFT;
+            else if (x >= c->fb.w - SNAP_EDGE_PX) c->snap = SNAP_RIGHT;
+        }
+        comp_damage_window(c,w);
+        if (c->snap != SNAP_NONE) comp_add_dirty(c, comp_snap_rect(c, c->snap));
+    }
+    if (!left) {
+        if (c->dragging) c->repaint = 1; /* restore glass; lower caches still match */
+        if (c->snap != SNAP_NONE) {
+            comp_snap_window(c, w, c->snap);
+        } else if (c->dragging) {
+            w->restore_cw = 0;
+        }
+        c->snap = SNAP_NONE;
         c->dragging = 0;
         c->drag_win = NULL;
-        if (dw) {
-            int snapped = 0;
-            if (dw->resizable) {
-                if (c->cursor_y <= WORK_TOP_RESERVE) {
-                    comp_snap_window(c, dw, 2); snapped = 1;      /* top → maximize */
-                } else if (c->cursor_x <= SNAP_EDGE_PX) {
-                    comp_snap_window(c, dw, 0); snapped = 1;      /* left half */
-                } else if (c->cursor_x >= c->fb.w - SNAP_EDGE_PX) {
-                    comp_snap_window(c, dw, 1); snapped = 1;      /* right half */
-                }
-            }
-            if (!snapped) {
-                glyph_window_mark_all_dirty(dw);
-                c->full_redraw = 1;
-            }
-        }
-        c->prev_buttons = buttons;
+    }
+}
+
+static void damage_title(glyph_window_t *w)
+{
+    glyph_window_mark_dirty_rect(w,(glyph_rect_t){0,0,w->surf_w,
+                                 GLYPH_TITLEBAR_HEIGHT+GLYPH_BORDER_WIDTH});
+}
+
+static void damage_grip(glyph_window_t *w)
+{
+    glyph_window_mark_dirty_rect(w,(glyph_rect_t){w->surf_w-GRIP,w->surf_h-GRIP,GRIP,GRIP});
+}
+
+static void title_press(compositor_t *c, glyph_window_t *w)
+{
+    int x = c->cursor_x, y = c->cursor_y;
+    c->pressed = comp_control_at(w,x,y);
+    if (c->pressed) {
+        c->drag_win = w;
+        c->last_tb_click_win = NULL;
+        damage_title(w);
         return;
     }
-
-    /* Right-button press edge — only windows that opt in via
-     * on_mouse_rdown receive it (lumen_server registers it on proxy
-     * windows; in-process windows ignore right clicks as before).
-     * Focus/raise semantics mirror a left click. */
-    {
-        int right = buttons & 2;
-        int prev_right = c->prev_buttons & 2;
-        if (right && !prev_right && !left) {
-            glyph_window_t *win = comp_window_at(c, c->cursor_x, c->cursor_y);
-            if (win && win->on_mouse_rdown) {
-                if (!win->chromeless && c->focused != win) {
-                    if (c->focused) {
-                        c->focused->focused_window = 0;
-                        glyph_window_mark_all_dirty(c->focused);
-                    }
-                    c->focused = win;
-                    win->focused_window = 1;
-                    comp_raise_window(c, win);
-                    glyph_window_mark_all_dirty(win);
-                }
-                win->on_mouse_rdown(win, c->cursor_x - win->x,
-                                    c->cursor_y - win->y);
-            }
-        }
+    comp_raise_window(c, w);
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    unsigned long long now = ts.tv_sec * 1000ULL + ts.tv_nsec / 1000000;
+    if (w->resizable && c->last_tb_click_win == w &&
+        now - c->last_tb_click_ms < (unsigned)g_glyph_theme.double_click_ms &&
+        abs(x - c->last_tb_click_x) < 6 && abs(y - c->last_tb_click_y) < 6) {
+        comp_toggle_maximize(c, w);
+        c->last_tb_click_win = NULL;
+        return;
     }
+    c->last_tb_click_ms = now;
+    c->last_tb_click_x = x;
+    c->last_tb_click_y = y;
+    c->last_tb_click_win = w;
+    c->drag_win = w;
+    c->drag_dx = x - w->x;
+    c->drag_dy = y - w->y;
+}
 
-    /* Button press edge (0 -> 1) */
-    if (left && !prev_left) {
-        glyph_window_t *win = comp_window_at(c, c->cursor_x, c->cursor_y);
-        if (win) {
-            /* Close button.  If the window has an on_close callback (e.g.
-             * a proxy window owned by an external client), invoke it so the
-             * owner can run its own teardown; otherwise destroy directly. */
-            if (win->closeable && hit_close_button(win, c->cursor_x, c->cursor_y)) {
-                if (win->on_close)
-                    win->on_close(win);
-                else
-                    comp_remove_window(c, win);
-                c->prev_buttons = buttons;
-                return;
-            }
-
-            /* Green (maximize) button — resizable windows only. */
-            if (win->resizable && hit_maximize_button(win, c->cursor_x, c->cursor_y)) {
-                comp_toggle_maximize(c, win);
-                c->prev_buttons = buttons;
-                return;
-            }
-
-            /* Yellow (minimize) button — any chromed window. */
-            if (!win->chromeless && hit_minimize_button(win, c->cursor_x, c->cursor_y)) {
-                comp_minimize_window(c, win);
-                c->prev_buttons = buttons;
-                return;
-            }
-
-            /* Titlebar drag — skip for chromeless windows (panels) */
-            if (!win->chromeless && hit_titlebar(win, c->cursor_x, c->cursor_y)) {
-                /* Double-click a resizable window's titlebar → maximize toggle. */
-                unsigned long long t = now_ms();
-                if (win->resizable && c->last_tb_click_win == win &&
-                    t - c->last_tb_click_ms < DOUBLE_CLICK_MS &&
-                    abs(c->cursor_x - c->last_tb_click_x) < 6 &&
-                    abs(c->cursor_y - c->last_tb_click_y) < 6) {
-                    comp_toggle_maximize(c, win);
-                    c->last_tb_click_win = NULL;
-                    c->prev_buttons = buttons;
-                    return;
-                }
-                c->last_tb_click_ms  = t;
-                c->last_tb_click_x   = c->cursor_x;
-                c->last_tb_click_y   = c->cursor_y;
-                c->last_tb_click_win = win;
-
-                c->dragging = 1;
-                c->drag_win = win;
-                c->drag_dx = c->cursor_x - win->x;
-                c->drag_dy = c->cursor_y - win->y;
-                if (c->focused != win) {
-                    if (c->focused)
-                        c->focused->focused_window = 0;
-                    c->focused = win;
-                    win->focused_window = 1;
-                    comp_raise_window(c, win);
-                    for (int i = 0; i < c->nwindows; i++)
-                        glyph_window_mark_all_dirty(c->windows[i]);
-                }
-
-
-                c->prev_buttons = buttons;
-                return;
-            }
-
-            /* Click on window — chromeless panels don't steal focus or raise */
-            if (!win->chromeless && c->focused != win) {
-                if (c->focused) {
-                    c->focused->focused_window = 0;
-                    glyph_window_mark_all_dirty(c->focused);
-                }
-                c->focused = win;
-                win->focused_window = 1;
-                comp_raise_window(c, win);
-                glyph_window_mark_all_dirty(win);
-            }
-
-            /* Dispatch to glyph window (converts to window-local coords) */
-            int local_x = c->cursor_x - win->x;
-            int local_y = c->cursor_y - win->y;
-
-            /* Content area mouse-down: start content drag for text selection.
-             * Only for terminal windows (have on_mouse_down), not widget windows. */
-            if (win->on_mouse_down && win->priv) {
-                win->on_mouse_down(win, local_x, local_y);
-                c->content_drag_win = win;
-            }
-
-            glyph_window_dispatch_mouse(win, 1, local_x, local_y);
-        } else {
-            /* Click on empty desktop — start selection box */
-            c->selecting = 1;
-            c->sel_x0 = c->cursor_x;
-            c->sel_y0 = c->cursor_y;
-            c->sel_x1 = c->cursor_x;
-            c->sel_y1 = c->cursor_y;
-        }
+static void title_release(compositor_t *c, glyph_window_t *under)
+{
+    glyph_window_t *w = c->drag_win;
+    enum control button = c->pressed;
+    c->pressed = CONTROL_NONE;
+    c->drag_win = NULL;
+    damage_title(w);
+    if (w != under || button != comp_control_at(w,c->cursor_x,c->cursor_y)) return;
+    switch (button) {
+    case CONTROL_CLOSE:
+        if (w->on_close) w->on_close(w);
+        else comp_remove_window(c,w);
+        return;
+    case CONTROL_MINIMIZE: comp_minimize_window(c,w); return;
+    case CONTROL_MAXIMIZE: comp_raise_window(c,w); comp_toggle_maximize(c,w); return;
+    case CONTROL_NONE: return;
     }
+}
 
+void comp_dnd_start(compositor_t *c, glyph_window_t *src, uint8_t op,
+                    const char *label, const char *path)
+{
+    if (!(c->prev_buttons & 1) || c->content_drag_win != src) return;
+    c->dnd_active = 1;
+    c->dnd_op = op;
+    c->dnd_source = src;
+    c->dnd_over = NULL;
+    snprintf(c->dnd_label, sizeof(c->dnd_label), "%s", label && *label ? label : "1 item");
+    snprintf(c->dnd_path, sizeof(c->dnd_path), "%s", path ? path : "");
+    c->content_drag_win = NULL;
+    c->repaint = 1;
+}
+
+static void deliver_drag(compositor_t *c, glyph_window_t *over, int left)
+{
+    if (over && (!over->priv || over->tag >= 0)) over = NULL;
+    if (over != c->dnd_over && c->dnd_over)
+        lumen_proxy_send_drag_leave(c->dnd_over);
+    c->dnd_over = over;
+    if (over) {
+        int x = c->cursor_x - over->x, y = c->cursor_y - over->y;
+        if (left) lumen_proxy_send_drag_over(over, x, y, c->dnd_op);
+        else lumen_proxy_send_drop(over, x, y, c->dnd_op, c->dnd_path);
+    }
+    if (!left) {
+        c->dnd_active = 0;
+        c->dnd_source = c->dnd_over = NULL;
+    }
+    c->repaint = 1;
+}
+
+void comp_handle_mouse(compositor_t *c, uint8_t buttons, int dx, int dy, int scroll)
+{
+    int left = buttons & 1, pressed = buttons & ~c->prev_buttons;
     c->prev_buttons = buttons;
+    int spd = clamp(glyph_theme_pointer_speed(), 50, 400);
+    int ox = c->cursor_x, oy = c->cursor_y;
+    int x = c->cursor_x = clamp(ox + dx * spd / 100, 0, c->fb.w - 1);
+    int y = c->cursor_y = clamp(oy + dy * spd / 100, 0, c->fb.h - 1);
+    glyph_window_t *w = comp_window_at(c, x, y);
+    if (switcher_active()) {
+        switcher_mouse(c, pressed, scroll, x != ox || y != oy);
+        return;
+    }
+    if (c->frame && (pressed || scroll)) {
+        comp_cancel_frame(c);
+        return; /* cancel without clicking through to another control */
+    }
+    if (pressed) comp_dismiss_panel(c, w);
+    if (c->dnd_active) {
+        deliver_drag(c, w, left);
+        return;
+    }
+    if (scroll && w) {
+        if (glyph_theme_natural_scroll()) scroll = -scroll;
+        if (w->on_mouse_wheel) w->on_mouse_wheel(w, x - w->x, y - w->y, scroll);
+        else if (w->on_scroll) w->on_scroll(w, scroll > 0 ? 1 : -1);
+    }
+    if (c->drag_win) {
+        if (c->resizing) size_window(c,left);
+        else if (c->pressed) {
+            if (!left) title_release(c,w);
+            else if (x != ox || y != oy) damage_title(c->drag_win);
+        } else move_window(c, left);
+        return;
+    }
+    if (c->content_drag_win) {
+        glyph_window_t *v = c->content_drag_win;
+        if (left) {
+            if (v->on_mouse_move) v->on_mouse_move(v, x - v->x, y - v->y);
+        } else {
+            c->content_drag_win = NULL;
+            if (v->on_mouse_up) v->on_mouse_up(v, x - v->x, y - v->y);
+        }
+        return;
+    }
+    if (c->selecting) {
+        c->sel_x1 = x;
+        c->sel_y1 = y;
+        c->selecting = left;
+        c->repaint = 1;
+        return;
+    }
+    if (x != ox || y != oy) {
+        glyph_window_t *old = comp_window_at(c, ox, oy);
+        enum control before = comp_control_at(old, ox, oy);
+        enum control after = comp_control_at(w, x, y);
+        if (old != w || before != after) {
+            if (before) damage_title(old);
+            if (after) damage_title(w);
+        }
+        int was_grip = comp_grip_at(old,ox,oy), is_grip = comp_grip_at(w,x,y);
+        if (old != w || was_grip != is_grip) {
+            if (was_grip) damage_grip(old);
+            if (is_grip) damage_grip(w);
+        }
+        /* Send a leave position so panel highlights don't stick. The PTY's
+         * move callback extends a text selection, never call it on hover. */
+        if (!left && old && old != w && old->tag < 0 && old->on_mouse_move)
+            old->on_mouse_move(old, -1, -1);
+        if (!left && w && w->tag < 0 && w->on_mouse_move)
+            w->on_mouse_move(w, x - w->x, y - w->y);
+    }
+    if (!w) {
+        if (pressed & 2) {
+            switcher_open(c);
+            return;
+        }
+        if (pressed & 1) {
+            c->selecting = 1;
+            c->sel_x0 = c->sel_x1 = x;
+            c->sel_y0 = c->sel_y1 = y;
+        }
+        return;
+    }
+    if (!left && (pressed & 2) && w->on_mouse_rdown) {
+        comp_raise_window(c, w);
+        w->on_mouse_rdown(w, x - w->x, y - w->y);
+    }
+    if (!(pressed & 1)) return;
+    if (!w->chromeless && y < w->y + GLYPH_TITLEBAR_HEIGHT + GLYPH_BORDER_WIDTH) {
+        title_press(c, w);
+        return;
+    }
+    comp_raise_window(c, w);
+    if (comp_grip_at(w,x,y)) {
+        c->drag_win = w;
+        c->resizing = 1;
+        c->drag_dx = w->x + w->surf_w - x;
+        c->drag_dy = w->y + w->surf_h - y;
+        c->last_tb_click_win = NULL;
+        size_window(c,1);
+        return;
+    }
+    if (w->on_mouse_down) {
+        c->content_drag_win = w;
+        w->on_mouse_down(w, x - w->x, y - w->y);
+    }
 }

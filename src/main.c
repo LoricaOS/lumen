@@ -11,6 +11,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <glyph.h>
 #include <font.h>
@@ -19,6 +20,7 @@
 #include "compositor.h"
 #include "terminal.h"
 #include "about.h"
+#include "switcher.h"
 #include "error_viewer.h"
 #include "lumen_server.h"
 #include <image_load.h>
@@ -36,9 +38,8 @@ typedef struct __attribute__((packed)) {
 } mouse_event_t;
 
 static struct termios s_orig_termios;
-static volatile sig_atomic_t s_input_frozen;
-
-static void sigusr2_handler(int sig) { (void)sig; s_input_frozen = 0; }
+static int s_input_frozen;
+static int s_lock_fd = -1, s_resume_fd = -1;
 
 static void
 restore_terminal(void)
@@ -46,20 +47,15 @@ restore_terminal(void)
     tcsetattr(0, TCSANOW, &s_orig_termios);
 }
 
-/* ---- Clipboard ---- */
-
-#define CLIPBOARD_MAX 8192
-static char s_clipboard[CLIPBOARD_MAX];
-static int s_clipboard_len = 0;
-
-static void
-clipboard_set(const char *text, int len)
+static int
+inherited_fd(const char *arg)
 {
-    if (len > CLIPBOARD_MAX - 1)
-        len = CLIPBOARD_MAX - 1;
-    memcpy(s_clipboard, text, (unsigned)len);
-    s_clipboard[len] = '\0';
-    s_clipboard_len = len;
+    char *end;
+    errno = 0;
+    long fd = strtol(arg, &end, 10);
+    if (errno || *end || fd < 3 || fd > INT32_MAX ||
+        fcntl((int)fd,F_SETFD,FD_CLOEXEC) < 0) return -1;
+    return (int)fd;
 }
 
 /* ---- Wallpaper loading ---- */
@@ -128,28 +124,50 @@ load_wallpaper_file(wallpaper_t *wp, const char *path)
     return 0;
 }
 
-/* Desktop wallpaper (preset 0). A user-dropped image wins over the shipped .raw,
- * and any stb-supported format works. First candidate that decodes is used. */
+/* Picture presets. Keep only the active print at framebuffer resolution.
+ * Gradients don't need an image; user pictures win over automatic styling. */
 static void
 load_wallpaper(wallpaper_t *wp)
 {
     wp->pixels = NULL;
     wp->w = 0;
     wp->h = 0;
+    int preset = glyph_theme_wallpaper();
+    const char *print = glyph_theme_wallpaper_path(preset, glyph_theme_light());
+    if (!print) return;
 
+    /* A missing removable drive or an unreadable image must not prevent
+     * login. Never try to open devices or streams as a wallpaper. */
+    const char *path = g_glyph_theme.picture;
+    if (preset == 0 && *path) {
+        struct stat st;
+        glyph_pixbuf_t pb;
+        if (!lstat(path,&st) && S_ISREG(st.st_mode) &&
+            !glyph_pixbuf_load_file(path,&pb)) {
+            *wp = (wallpaper_t){pb.px,pb.w,pb.h};
+            return;
+        }
+    }
+
+    if (load_wallpaper_file(wp,print) == 0) return;
     static const char *const cands[] = {
         "/usr/share/wallpaper.png",  "/usr/share/wallpaper.jpg",
         "/usr/share/wallpaper.jpeg", "/usr/share/wallpaper.bmp",
         "/usr/share/wallpaper.raw",
     };
     for (size_t i = 0; i < sizeof(cands) / sizeof(cands[0]); i++)
-        if (load_wallpaper_file(wp, cands[i]) == 0)
+        if (strcmp(print, cands[i]) && load_wallpaper_file(wp, cands[i]) == 0)
             return;
 }
 
 /* ---- Compositor globals (used by the invoke handler) ---- */
 
 static int s_fb_w, s_fb_h;
+/* Setup can lose its socket during an in-place reexec. Only its terminal
+ * wait releases the singleton, not a window destroy or hangup. */
+static uint64_t s_setup_attempt;
+static int s_quick_pid;
+static int s_unresolved_jobs;
 
 /* ---- Built-in spawners exposed to citadel-dock via LUMEN_OP_INVOKE ---- */
 
@@ -158,9 +176,15 @@ static int s_fb_w, s_fb_h;
  * are inherited from the compositor's stderr (which is /dev/console),
  * so the child's diag prints reach the serial harness. */
 #define SYS_SPAWN 514
-static long
-spawn_external_client(const char *path)
+static void
+spawn_external_client(compositor_t *comp, const char *app, const char *path)
 {
+    glyph_launch_t *launch = glyph_launch_begin(&comp->launches,app,path);
+    if (!launch) {
+        error_viewer_report(comp,"Desktop","Cannot track another application.");
+        return;
+    }
+    uint64_t attempt = launch->attempt;
     /* LUMEN_FB_W/H let clients size their first window sensibly (the
      * protocol has no resize op in v1). /bin/terminal uses them to
      * clamp its 80x24 default on small framebuffers. */
@@ -178,65 +202,127 @@ spawn_external_client(const char *path)
     snprintf(user, sizeof(user), "USER=%s", (u && u[0]) ? u : "root");
     char *argv[] = { (char *)path, NULL };
     char *envp[] = { "PATH=/bin", home, user, fbw, fbh, NULL };
-    return syscall(SYS_SPAWN, path, argv, envp, 2 /* stderr→/dev/console */, 0);
+    long pid = syscall(SYS_SPAWN, path, argv, envp, 2 /* stderr→/dev/console */, 0);
+    int error = errno;
+    const glyph_failure_t *failure = glyph_launch_started(&comp->launches,attempt,pid,error);
+    if (pid <= 0) {
+        error_viewer_app(comp,failure);
+        return;
+    }
+    if (!strcmp(app,"gui-installer")) s_setup_attempt = attempt;
+    dprintf(2,"[LUMEN] spawned=%s pid=%ld attempt=%llu\n",app,pid,(unsigned long long)attempt);
 }
 
-#define SYS_REBOOT 169
-
-static void
-invoke_handler(compositor_t *comp, const char *name)
+static int reap_clients(compositor_t *comp, int ending)
 {
-    if (!name) return;
-    /* "lock" is an action, not a window: signal bastion (our parent) to raise
-     * the lock screen — the same path as Ctrl+Alt+L and the (now external)
-     * LoricaOS-menu Lock item. Also freezes our own keyboard input (matches the
-     * hotkey path) so keystrokes can't leak to the desktop while locked.
-     * Lets clients (Settings → Lock Screen, the desktop shell) trigger a lock
-     * without being a child of bastion themselves. */
-    if (strcmp(name, "lock") == 0) {
-        s_input_frozen = 1;
-        kill(getppid(), SIGUSR1);
-        dprintf(2, "[LUMEN] lock requested\n");
-        return;
-    }
-    /* "about"/"reboot"/"poweroff" need in-process compositor/POWER-cap
-     * access the desktop shell doesn't have (about_create is a built-in
-     * window; reboot/poweroff need the POWER cap lumen carries) — routed
-     * here the same way the old in-process LoricaOS menu handled them inline. */
-    if (strcmp(name, "about") == 0) {
-        glyph_window_t *aw = about_create(s_fb_w, s_fb_h);
-        if (aw) {
-            comp_add_window(comp, aw);
-            comp_raise_window(comp, aw);
-            comp->focused = aw;
-            aw->focused_window = 1;
-            glyph_window_mark_all_dirty(aw);
+    for (;;) {
+        int status;
+        pid_t pid = waitpid(-1,&status,WNOHANG);
+        if (pid < 0 && errno == EINTR) continue;
+        if (pid <= 0) return pid < 0 && errno == ECHILD;
+        if (pid == s_quick_pid) {
+            s_quick_pid = 0;
+            if (!WIFEXITED(status) || WEXITSTATUS(status) == 124) s_unresolved_jobs = 1;
+            dprintf(2,"[LUMEN] quick shell reaped pid=%d\n",pid);
+            continue;
         }
+        glyph_launch_t *child = glyph_launch_child(&comp->launches,pid);
+        if (!child || !(WIFEXITED(status) || WIFSIGNALED(status))) continue;
+        uint64_t attempt = child->attempt;
+        if (attempt == comp->quit.attempt) switcher_cancel_quit(comp);
+        if (child->expected_signal && WIFSIGNALED(status) &&
+            WTERMSIG(status) == child->expected_signal)
+            dprintf(2,"[LUMEN] forced exit attempt=%llu\n",(unsigned long long)attempt);
+        if (attempt == s_setup_attempt) s_setup_attempt = 0;
+        if (!strcmp(child->app,"terminal") &&
+            (!WIFEXITED(status) || WEXITSTATUS(status) == 124)) s_unresolved_jobs = 1;
+        const glyph_failure_t *failure = glyph_launch_waited(&comp->launches,attempt,pid,status);
+        dprintf(2,"[LUMEN] reaped pid=%d attempt=%llu\n",pid,(unsigned long long)attempt);
+        if (!ending) error_viewer_app(comp,failure);
+    }
+}
+
+/* Share the logout budget with Bastion and Vigil. This first stage
+ * covers only our direct children. Never select by PID or group. */
+static int end_clients(compositor_t *comp, glyph_window_t *quick, int reviewed)
+{
+    struct timespec start, now;
+    int timed = !clock_gettime(CLOCK_MONOTONIC,&start);
+    lumen_server_disconnect(reviewed);
+    if (quick && quick->tag >= 0) close(quick->tag);
+    for (;;) {
+        if (reap_clients(comp,1)) {
+            dprintf(2,"[LUMEN] direct children drained\n");
+            if (s_unresolved_jobs) {
+                dprintf(2,"[LUMEN] terminal job wait unresolved\n");
+                return -1;
+            }
+            return 0;
+        }
+        if (!timed || clock_gettime(CLOCK_MONOTONIC,&now) ||
+            now.tv_sec - start.tv_sec > 2 ||
+            (now.tv_sec - start.tv_sec == 2 && now.tv_nsec >= start.tv_nsec))
+            break;
+        usleep(10000);
+    }
+    dprintf(2,"[LUMEN] direct child wait unresolved\n");
+    return -1;
+}
+
+void
+comp_invoke(compositor_t *comp, const char *name)
+{
+    if (!name || comp->confirmed) return;
+    /* Only Bastion may resume this compositor. The shell and hotkey
+     * both request a lock, never a display-manager password prompt. */
+    if (strcmp(name, "lock") == 0) {
+        if (s_input_frozen) return;
+        lumen_shell_key(comp,0);
+        comp_cancel_frame(comp);
+        switcher_cancel_quit(comp);
+        if (switcher_active()) switcher_key(comp, 27);
+        glyph_cursor_hide();
+        s_input_frozen = 1;
+        if (s_lock_fd < 0 || write(s_lock_fd,"L",1) != 1) {
+            s_input_frozen = 0;
+            error_viewer_report(comp, "Bastion", "Could not lock the session.");
+            comp->full_redraw = 1;
+        } else dprintf(2, "[LUMEN] lock requested\n");
         return;
     }
-    if (strcmp(name, "reboot") == 0) {
-        /* Ctrl-alt-del convention: vigil tears down services + syncs before
-         * the reset. Raw sys_reboot only as fallback. */
-        if (kill(1, SIGINT) != 0)
-            syscall(SYS_REBOOT, 1L);
+    enum session_action action = SESSION_NONE;
+    if (!strcmp(name, "sign-out")) action = SESSION_SIGN_OUT;
+    /* The new request verbs must not trigger an old compositor's
+     * immediate power action. Legacy callers still need confirmation. */
+    else if (!strcmp(name, "request-restart") || !strcmp(name, "reboot"))
+        action = SESSION_RESTART;
+    else if (!strcmp(name, "request-shutdown") || !strcmp(name, "poweroff"))
+        action = SESSION_POWER_OFF;
+    if (action) {
+        if (s_input_frozen || switcher_active()) return;
+        if (s_setup_attempt) {
+            error_viewer_report(comp, "Setup", "Close Setup before ending the session.");
+            return;
+        }
+        if (!lumen_review_changes(comp)) switcher_confirm(comp, action);
         return;
     }
-    if (strcmp(name, "poweroff") == 0) {
-        /* Signal init (PID 1) for graceful shutdown — same path as the
-         * physical ACPI power button. */
-        kill(1, SIGTERM);
+    if (strcmp(name, "overview") == 0) {
+        switcher_open(comp);
+        return;
+    }
+    if (strcmp(name, "welcome") == 0) {
+        about_show(comp, 1);
+        return;
+    }
+    if (strcmp(name, "about") == 0) {
+        about_show(comp, 0);
         return;
     }
     /* The Applications launcher is a shell component in /bin (it must
      * not index itself), so it's dispatched here, not via /apps. */
     if (strcmp(name, "applications") == 0) {
-        long pid = spawn_external_client("/bin/applications");
-        dprintf(2, "[LUMEN] window_opened=applications pid=%ld\n", pid);
-        if (pid < 0) {
-            char detail[96];
-            snprintf(detail, sizeof(detail), "launch failed (error %ld)", pid);
-            error_viewer_report(comp, "applications", detail);
-        }
+        spawn_external_client(comp,"applications","/bin/applications");
         return;
     }
     /* Everything else resolves through the /apps bundle registry. A
@@ -247,13 +333,19 @@ invoke_handler(compositor_t *comp, const char *name)
         dprintf(2, "[LUMEN] invoke: not found name=%s\n", name);
         return;
     }
-    long pid = spawn_external_client(app.exec);
-    dprintf(2, "[LUMEN] window_opened=%s pid=%ld\n", app.id, pid);
-    if (pid < 0) {
-        char detail[96];
-        snprintf(detail, sizeof(detail), "launch failed (error %ld)", pid);
-        error_viewer_report(comp, app.id, detail);
-    }
+    if (!strcmp(app.id,"gui-installer") && s_setup_attempt) return;
+    spawn_external_client(comp,app.id,app.exec);
+}
+
+/* Read cursor backgrounds from ordinary RAM, not the video aperture.
+ * Night light transforms the scanout, and guides paint directly onto it. */
+static void show_cursor(const compositor_t *c)
+{
+    glyph_rect_t arrow = {c->cursor_x,c->cursor_y,GLYPH_CURSOR_W,GLYPH_CURSOR_H};
+    int direct = glyph_theme_night_light() ||
+                 glyph_rect_intersects(arrow,c->last_outline) ||
+                 glyph_rect_intersects(arrow,c->last_badge);
+    glyph_cursor_show_from(arrow.x,arrow.y,direct ? NULL : &c->back);
 }
 
 /* boot_mark — timestamped boot-profiling milestone on CLOCK_MONOTONIC (same
@@ -277,9 +369,18 @@ boot_mark(const char *phase)
 }
 
 int
-main(void)
+main(int argc, char **argv)
 {
     boot_mark("lumen-enter");
+    if (argc != 5 || strcmp(argv[1], "--bastion")) {
+        dprintf(2, "[LUMEN] requires a display socket from matching Bastion\n");
+        return 127;
+    }
+    s_lock_fd = inherited_fd(argv[2]);
+    s_resume_fd = inherited_fd(argv[3]);
+    int display = inherited_fd(argv[4]);
+    if (s_lock_fd < 3 || s_resume_fd < 3 || display < 3 || s_lock_fd == s_resume_fd ||
+        display == s_lock_fd || display == s_resume_fd) return 127;
     /* Refuse to run nested. Lumen sets LUMEN_RUNNING=1 below before
      * spawning any children, so any descendant that re-execs lumen
      * (e.g. user types `lumen` in a Lumen terminal) will trip this
@@ -292,9 +393,6 @@ main(void)
         return 1;
     }
     setenv("LUMEN_RUNNING", "1", 1);
-
-    /* Note: Caps come from kernel policy at exec time. Bastion (parent)
-     * handles cap delegation. Lumen runs with baseline caps only. */
 
     fb_info_t fb_info;
     memset(&fb_info, 0, sizeof(fb_info));
@@ -314,13 +412,13 @@ main(void)
     if (!backbuf)
         return 1;
 
-    /* Initialize TTF font renderer (loads Inter + JetBrains Mono) */
+    /* Initialize Glyph's desktop fonts and theme. */
     font_init();
 
     /* Ignore job control signals -- compositor always reads keyboard */
     signal(SIGTTIN, SIG_IGN);
     signal(SIGTTOU, SIG_IGN);
-    signal(SIGUSR2, sigusr2_handler);
+    signal(SIGPIPE, SIG_IGN);
 
     /* Set stdin to raw mode */
     tcgetattr(0, &s_orig_termios);
@@ -344,94 +442,28 @@ main(void)
     s_fb_h = fb_h;
 
     /* Start external window server */
-    int lumen_srv_fd = lumen_server_init();
-    int lumen_srv_errno = errno;
-    if (lumen_srv_fd < 0)
-        dprintf(2, "[LUMEN] warning: could not open /run/lumen.sock\n");
+    if (lumen_server_init(display) < 0) return 127;
 
-    /* The desktop background is the installed wallpaper image
-     * (/usr/share/wallpaper.raw, shipped with this package); the compositor
-     * falls back to a plain gradient only if it is missing. */
+    /* Decode and fit the selected picture once, before the first frame. */
     load_wallpaper(&comp.wallpaper);
+    comp_fit_wallpaper(&comp);
     boot_mark("lumen-wallpaper");
 
-    /* Register INVOKE handler so external dock can spawn built-ins. */
-    lumen_server_set_invoke_handler(invoke_handler);
-
-    size_t fb_bytes = (size_t)pitch_px * fb_h * 4;
-
-    /* Initial full composite — renders desktop to backbuf, then copies to FB.
-     * We need the backbuf result but NOT the FB write. Temporarily swap FB
-     * pointer so comp_composite writes to a throwaway buffer. */
-    comp.full_redraw = 1;
-    glyph_cursor_hide();
-
-    /* Save real FB pointer, point compositor at backbuf (it'll memcpy backbuf→"fb"
-     * which is a no-op since they're the same). Then restore. */
-    uint32_t *real_fb = comp.fb.buf;
-    comp.fb.buf = backbuf;  /* composite writes backbuf→backbuf (harmless) */
     comp_composite(&comp);
-    comp.fb.buf = real_fb;  /* restore real FB */
     boot_mark("lumen-composited");
-
-    /* Present the composited desktop directly — hard cut from Bastion's last
-     * frame to the desktop. The old snapshot+crossfade animation cost ~150-250ms
-     * of pure time-to-desktop (it was the single biggest chunk of the boot→
-     * desktop timeline) and has been removed. */
-    memcpy(fb, backbuf, fb_bytes);
     syscall(515, 0L);           /* present the composited desktop */
 
-    /* Signal test harness: fade-in complete, desktop is on screen */
+    /* Signal test harness: desktop is on screen. */
     boot_mark("lumen-ready");
+    if (write(s_lock_fd,"R",1) != 1) return 1;
     dprintf(2, "[LUMEN] ready\n");
 
-    glyph_cursor_show(comp.cursor_x, comp.cursor_y);
+    show_cursor(&comp);
 
-    /* Dropdown terminal -- created at startup, starts hidden */
-    int dropdown_master_fd = -1;
-    glyph_window_t *dropdown_win = terminal_create_dropdown(fb_w, fb_h,
-                                                            &dropdown_master_fd);
-    glyph_window_t *prev_focus = NULL;  /* focus before dropdown opened */
-
-    if (dropdown_win) {
-        comp_add_window(&comp, dropdown_win);
-        comp_raise_window(&comp, dropdown_win);
-        dropdown_win->visible = 0;
-        /* Restore focus (dropdown stole it on add) */
-        if (comp.nwindows > 1) {
-            comp.focused = comp.windows[comp.nwindows - 2];
-            comp.focused->focused_window = 1;
-            dropdown_win->focused_window = 0;
-        } else {
-            comp.focused = NULL;
-        }
-        comp.full_redraw = 0;
-    }
-
-    (void)0; /* esc_pending removed — sequences collected inline */
-
-    /* First-boot disclaimer: show the About window (which carries the v1
-     * software disclaimer) on every Lumen startup.  Users can close it
-     * immediately; it's a reminder, not a blocker. */
-    {
-        glyph_window_t *aw = about_create(fb_w, fb_h);
-        if (aw) {
-            comp_add_window(&comp, aw);
-            comp_raise_window(&comp, aw);
-            comp.focused = aw;
-            aw->focused_window = 1;
-            glyph_window_mark_all_dirty(aw);
-            comp.full_redraw = 1;
-        }
-    }
-
-    if (lumen_srv_fd < 0) {
-        char detail[96];
-        snprintf(detail, sizeof(detail),
-                 "could not publish /run/lumen.sock (errno=%d)",
-                 lumen_srv_errno);
-        error_viewer_report(&comp, "Lumen", detail);
-    }
+    /* Don't allocate a surface, PTY and shell for an unopened terminal.
+     * Once opened the same session survives hiding and showing it. */
+    glyph_window_t *dropdown_win = NULL;
+    /* The shell's welcome notification opens the guide on demand. */
 
     /* Clock update counter */
     int clock_counter = 0;
@@ -440,50 +472,96 @@ main(void)
     char kbd_byte;
     mouse_event_t mev;
     char pty_buf[512];
-    int was_animating = 0;   /* drove a window open-animation last iteration */
+    int had_screenshot = 0;
+    struct pollfd manager = { .fd = s_resume_fd, .events = POLLIN };
+    int reviewed = 0;
 
     for (;;) {
         int activity = 0;
-        int mouse_only = 0;  /* 1 = only mouse moved, no content change */
+        int cursor_x = comp.cursor_x, cursor_y = comp.cursor_y;
         ssize_t n;
 
+        /* Bastion owns the input devices AND framebuffer while locked.
+         * Do not drain its events or let even a panel tick paint over it. */
+        if (!s_input_frozen) {
+            /* No unsolicited messages. EOF, even outside lock, means
+             * Bastion no longer owns this session. Release the display. */
+            int rc = poll(&manager,1,0);
+            if (rc < 0 && errno == EINTR) continue;
+            if (rc != 0) {
+                dprintf(2,"[LUMEN] display manager disconnected\n");
+                break;
+            }
+        } else {
+            char byte;
+            ssize_t got;
+            do got = read(s_resume_fd,&byte,1); while (got < 0 && errno == EINTR);
+            if (got != 1 || byte != 'U') break;
+            s_input_frozen = 0;
+            comp.full_redraw = 1;
+            comp.prev_buttons = 0;
+            comp.drag_win = comp.content_drag_win = NULL;
+            comp.dnd_active = 0;
+            comp.dnd_source = comp.dnd_over = NULL;
+            comp.dragging = comp.selecting = comp.resizing = 0;
+            comp.pressed = CONTROL_NONE;
+            comp.snap = SNAP_NONE;
+            dprintf(2, "[LUMEN] session resumed\n");
+        }
         /* Reap exited clients (launcher, apps, terminals). Lumen is their
          * parent (sys_spawn sets ppid), and the kernel does NOT auto-reap on
          * an ignored SIGCHLD — so without this each exited app lingers as a
          * zombie, holding ~3.6 MB of user pages until reaped and consuming a
          * MAX_PROCESSES slot (the GUI would stop spawning after ~63 opens). */
-        while (waitpid(-1, NULL, WNOHANG) > 0)
-            ;
+        reap_clients(&comp,0);
 
         error_viewer_poll(&comp);
 
         /* Service external window clients */
-        if (lumen_srv_fd >= 0) {
-            if (lumen_server_tick(&comp, lumen_srv_fd))
-                activity = 1;
-        }
+        if (lumen_server_tick(&comp, display)) activity = 1;
 
-        /* Push the open-window list to the dock when focus/stacking changed. */
+        /* A focused client's SET_MENU also pushes directly on publication. */
         if (comp.windows_changed) {
             comp.windows_changed = 0;
             lumen_server_push_window_list(&comp);
+            lumen_server_push_focused_menu(&comp);
+            if (switcher_active()) switcher_refresh(&comp);
         }
-        /* The focused window's menu goes to the desktop shell EVERY iteration,
-         * not just on windows_changed. That flag means "created/destroyed/
-         * raised" and several paths move comp.focused without setting it (the
-         * dropdown terminal hiding, for one), so the bar kept showing the menu
-         * of whatever was focused at the last create — usually nothing. This
-         * call is self-deduplicating: it builds the state and returns early
-         * unless the CONTENT changed, so the steady-state cost is one memcmp
-         * per frame and nothing goes on the wire. */
-        lumen_server_push_focused_menu(&comp);
 
         /* Poll keyboard (stdin, raw mode, non-blocking via VMIN=0) */
-        n = read(0, &kbd_byte, 1);
-        if (n == 1 && s_input_frozen) {
-            /* Screen locked — discard all input */
-            goto next_poll;
+        if (s_input_frozen) continue;
+        /* Pending replies and terminal waits take priority over a selection
+         * from the previous frame. Never route app actions to PID 1. */
+        lumen_check_quit(&comp);
+        if (comp.confirmed) {
+            enum session_action action = comp.confirmed;
+            comp.confirmed = SESSION_NONE;
+            if (action != SESSION_SIGN_OUT && action != SESSION_RESTART &&
+                action != SESSION_POWER_OFF) continue;
+            if (!s_setup_attempt && !lumen_review_changes(&comp)) {
+                if (action != SESSION_SIGN_OUT) {
+                    /* Only PID 1 may coordinate the final waits and
+                     * filesystem barrier. Never fall back to a raw reset. */
+                    int restart = action == SESSION_RESTART;
+                    dprintf(2, "[LUMEN] dispatch %s\n", restart ? "restart" : "shutdown");
+                    if (kill(1, restart ? SIGINT : SIGTERM) != 0) {
+                        error_viewer_report(&comp, "Power",
+                            "Request failed. Dismiss and try again.");
+                        continue;
+                    }
+                    /* End dispatch without acknowledging a sign-out.
+                     * Vigil owns the login scope, including any client
+                     * that outlives the compositor's direct waits. */
+                    break;
+                }
+                /* Start the manager's deadline only AFTER confirmation
+                 * and the last dirty-document check. */
+                reviewed = write(s_lock_fd,"D",1) == 1;
+                break;
+            }
+            continue;
         }
+        n = read(0, &kbd_byte, 1);
         if (n == 1) {
             /* ESC prefix handling: collect the full escape sequence
              * immediately (no sleeping between bytes).  The kbd ISR pushes
@@ -504,6 +582,17 @@ main(void)
                 }
 
                 if (!got_eb) {
+                    if (comp_frame_key(&comp, 27)) {
+                        activity = 1;
+                        goto next_poll;
+                    }
+                    if (switcher_active()) {
+                        switcher_key(&comp, 27);
+                        activity = 1;
+                        goto next_poll;
+                    }
+                    if (lumen_shell_key(&comp,27)) goto next_poll;
+                    if (comp_dismiss_panel(&comp, NULL)) goto next_poll;
                     /* Bare ESC — dispatch to focused window's on_key */
                     if (comp.focused && comp.focused->on_key) {
                         comp.focused->on_key(comp.focused, '\033');
@@ -519,43 +608,67 @@ main(void)
                     goto next_poll;
                 }
 
+                /* Another chord supersedes a preview. ESC [ is CSI, not
+                 * an Alt chord; keep its arrows with the capture owner. */
+                if (eb != '[') comp_cancel_frame(&comp);
+                if (eb == '/' && lumen_shell_key(&comp,SHELL_MENU_KEY)) {
+                    activity = 1;
+                    goto next_poll;
+                }
+                if (eb != '[') lumen_shell_key(&comp,0);
+                if (eb == ' ') {
+                    comp_dismiss_panel(&comp, NULL);
+                    if (switcher_active()) switcher_key(&comp, 27);
+                    else switcher_open(&comp);
+                    activity = 1;
+                    goto next_poll;
+                }
+                /* Alt+Tab aliases Ctrl+Alt+I on the PS/2 stream. Backtick
+                 * is unambiguous and leaves the installer shortcut intact. */
+                if (eb == '`' && (!comp.focused || comp.focused->tag < 0)) {
+                    comp_dismiss_panel(&comp, NULL);
+                    switcher_windows(&comp);
+                    activity = 1;
+                    goto next_poll;
+                }
+                if (switcher_active() && eb != '[' && eb != 0x0C)
+                    goto next_poll;
+
+                if (comp_arrange_key(&comp, eb)) {
+                    comp_dismiss_panel(&comp, NULL);
+                    activity = 1;
+                    goto next_poll;
+                }
+
+                /* Alt+W closes one window. Alt+Q asks just this instance
+                 * to quit. Quick Terminal retains its Alt sequences. */
+                if ((eb == 'w' || eb == 'q') && comp.focused && !comp.focused->chromeless) {
+                    if (eb == 'q') lumen_quit_app(&comp);
+                    else if (comp.focused->closeable && comp.focused->on_close) {
+                        switcher_cancel_quit(&comp);
+                        comp.focused->on_close(comp.focused);
+                    }
+                    activity = 1;
+                    goto next_poll;
+                }
+
                 /* Ctrl+Alt+T (0x14) — toggle dropdown */
-                if (eb == 0x14 && dropdown_win) {
+                if (eb == 0x14) {
+                    if (!dropdown_win && comp.nwindows < MAX_WINDOWS && comp.next_gid != UINT32_MAX) {
+                        dropdown_win = terminal_create_dropdown(fb_w, fb_h, &s_quick_pid);
+                        if (dropdown_win) comp_add_window(&comp, dropdown_win);
+                    }
+                    if (!dropdown_win) {
+                        error_viewer_report(&comp, "Quick terminal",
+                                            "Close another window and try again.");
+                        goto next_poll;
+                    }
                     if (dropdown_win->visible) {
                         dropdown_win->visible = 0;
-                        dropdown_win->focused_window = 0;
-                        int prev_valid = 0;
-                        if (prev_focus) {
-                            for (int wi = 0; wi < comp.nwindows; wi++) {
-                                if (comp.windows[wi] == prev_focus) {
-                                    prev_valid = 1;
-                                    break;
-                                }
-                            }
-                        }
-                        if (prev_valid) {
-                            comp.focused = prev_focus;
-                            prev_focus->focused_window = 1;
-                        } else {
-                            comp.focused = NULL;
-                            for (int wi = comp.nwindows - 1; wi >= 0; wi--) {
-                                if (comp.windows[wi]->visible &&
-                                    comp.windows[wi] != dropdown_win) {
-                                    comp.focused = comp.windows[wi];
-                                    comp.focused->focused_window = 1;
-                                    break;
-                                }
-                            }
-                        }
+                        comp_focus_top(&comp);
                     } else {
-                        prev_focus = comp.focused;
-                        if (prev_focus)
-                            prev_focus->focused_window = 0;
                         dropdown_win->visible = 1;
-                        comp.focused = dropdown_win;
-                        dropdown_win->focused_window = 1;
                         comp_raise_window(&comp, dropdown_win);
-                        glyph_window_mark_all_dirty(dropdown_win);
                     }
                     comp.full_redraw = 1;
                     activity = 1;
@@ -564,22 +677,26 @@ main(void)
 
                 /* Ctrl+Alt+I (0x09) — launch GUI installer */
                 if (eb == 0x09) {
-                    invoke_handler(&comp, "gui-installer");
+                    comp_invoke(&comp, "gui-installer");
                     activity = 1;
                     goto next_poll;
                 }
 
                 /* Ctrl+Alt+R (0x12) — Run launcher */
                 if (eb == 0x12) {
-                    invoke_handler(&comp, "run");
+                    comp_invoke(&comp, "run");
                     activity = 1;
                     goto next_poll;
                 }
 
                 /* Ctrl+Alt+L (0x0C) — lock screen */
                 if (eb == 0x0C) {
-                    s_input_frozen = 1;
-                    kill(getppid(), SIGUSR1);
+                    comp_invoke(&comp, "lock");
+                    activity = 1;
+                    goto next_poll;
+                }
+                if (eb == 0x11) {
+                    comp_invoke(&comp, "sign-out");
                     activity = 1;
                     goto next_poll;
                 }
@@ -587,11 +704,14 @@ main(void)
                 /* Ctrl+Shift+C (0x03) or Alt+C ('c') — copy */
                 if ((eb == 0x03 || eb == 'c') && comp.focused &&
                     terminal_has_selection(comp.focused)) {
-                    char sel_buf[CLIPBOARD_MAX];
+                    char sel_buf[sizeof(comp.clipboard.data)+1];
                     int sel_len = terminal_copy_selection(comp.focused,
-                                                         sel_buf, CLIPBOARD_MAX);
-                    if (sel_len > 0) {
-                        clipboard_set(sel_buf, sel_len);
+                                                         sel_buf, sizeof(sel_buf));
+                    if (sel_len >= (int)sizeof(comp.clipboard.data)) {
+                        error_viewer_report(&comp,"Clipboard","Copy up to 1,023 bytes at a time.");
+                    } else if (sel_len > 0) {
+                        comp.clipboard = (lumen_clip_t){.kind = LUMEN_CLIP_TEXT};
+                        memcpy(comp.clipboard.data,sel_buf,(size_t)sel_len);
                         terminal_clear_selection(comp.focused);
                     }
                     activity = 1;
@@ -600,9 +720,15 @@ main(void)
 
                 /* Ctrl+Shift+V (0x16) or Alt+V ('v') — paste */
                 if ((eb == 0x16 || eb == 'v') && comp.focused &&
-                    comp.focused->tag >= 0 && s_clipboard_len > 0) {
-                    write(comp.focused->tag, s_clipboard,
-                          (unsigned)s_clipboard_len);
+                    comp.focused->tag >= 0 && comp.clipboard.data[0]) {
+                    /* Never submit a pasted command or inject terminal
+                     * controls. File tokens are for paste-aware apps. */
+                    const char *text = comp.clipboard.data;
+                    if (comp.clipboard.kind != LUMEN_CLIP_TEXT ||
+                        !lumen_terminal_line(text))
+                        error_viewer_report(&comp,"Clipboard","Paste one line of text at a time.");
+                    else
+                        write(comp.focused->tag,text,strlen(text));
                     activity = 1;
                     goto next_poll;
                 }
@@ -641,20 +767,28 @@ main(void)
                         goto next_poll;
                     }
 
+                    unsigned char arrow = slen == 3 && seq[2] >= 'A' && seq[2] <= 'D'
+                                         ? 0xf1 + seq[2] - 'A' : 0;
+                    if (switcher_active() || comp.frame) {
+                        if (arrow) {
+                            if (!comp_frame_key(&comp,arrow)) switcher_key(&comp,arrow);
+                        } else if (switcher_active() && slen == 3) {
+                            if (seq[2] == 'H') switcher_key(&comp, SWITCHER_HOME);
+                            if (seq[2] == 'F') switcher_key(&comp, SWITCHER_END);
+                        }
+                        activity = 1;
+                        goto next_poll;
+                    }
+                    if (lumen_shell_key(&comp,arrow)) {
+                        activity = 1;
+                        goto next_poll;
+                    }
                     int mfd = (comp.focused && comp.focused->tag >= 0)
                               ? comp.focused->tag : -1;
                     if (mfd >= 0) {
                         write(mfd, seq, (unsigned)slen);
-                    } else if (comp.focused && comp.focused->on_key &&
-                               slen == 3) {
-                        char synth = 0;
-                        switch (seq[2]) {
-                        case 'A': synth = (char)0xF1; break; /* Up */
-                        case 'B': synth = (char)0xF2; break; /* Down */
-                        case 'C': synth = (char)0xF3; break; /* Right */
-                        case 'D': synth = (char)0xF4; break; /* Left */
-                        }
-                        if (synth) comp.focused->on_key(comp.focused, synth);
+                    } else if (arrow && comp.focused && comp.focused->on_key) {
+                        comp.focused->on_key(comp.focused,(char)arrow);
                     }
                     activity = 1;
                     goto next_poll;
@@ -679,7 +813,14 @@ main(void)
              * proxy windows (gui-installer etc.) get LUMEN_EV_KEY. Fall back
              * to a direct PTY write only when the focused window has no
              * on_key handler (legacy path). */
-            if (comp.focused && comp.focused->on_key) {
+            if (comp.frame) {
+                comp_frame_key(&comp, (unsigned char)kbd_byte);
+            } else if (switcher_active()) {
+                switcher_key(&comp, (unsigned char)kbd_byte);
+            } else if (lumen_shell_key(&comp,(unsigned char)kbd_byte < 128 ? kbd_byte : 0)) {
+                activity = 1;
+                goto next_poll;
+            } else if (comp.focused && comp.focused->on_key) {
                 comp.focused->on_key(comp.focused, kbd_byte);
             } else {
                 int mfd = (comp.focused && comp.focused->tag >= 0)
@@ -691,34 +832,28 @@ main(void)
             activity = 1;
         }
 next_poll:
+        if (s_input_frozen) continue;
+        if (comp.confirmed) continue;
 
-        /* Poll mouse -- BATCH: drain all pending events */
+        /* Coalesce motion, never button transitions. A down/up pair can
+         * easily arrive in one batch during a slow software frame. */
         if (mouse_fd >= 0) {
-            int16_t total_dx = 0, total_dy = 0, total_scroll = 0;
-            uint8_t final_buttons = 0;
-            int mouse_moved = 0;
-            while (1) {
+            int dx = 0, dy = 0, scroll = 0;
+            for (int i = 0; i < 128; ++i) {
                 n = read(mouse_fd, &mev, sizeof(mev));
                 if (n != (ssize_t)sizeof(mev))
                     break;
-                total_dx += mev.dx;
-                total_dy += mev.dy;
-                total_scroll += mev.scroll;
-                final_buttons = mev.buttons;
-                mouse_moved = 1;
-            }
-            if (mouse_moved) {
-                /* Top-bar/LoricaOS-menu/app-menu/volume-popup clicks are now
-                 * handled by /bin/lumen-shell via the external window
-                 * protocol (same mechanism as citadel-dock's dock clicks) —
-                 * ordinary window hit-testing/dispatch covers it. */
-                comp_handle_mouse(&comp, final_buttons, total_dx, total_dy, total_scroll);
-                /* If no buttons pressed/released and no drag, this is
-                 * mouse-only movement — skip full composite */
-                if (!activity && !(final_buttons & 1) && !comp.dragging)
-                    mouse_only = 1;
                 activity = 1;
+                dx += mev.dx;
+                dy += mev.dy;
+                scroll += mev.scroll;
+                if (mev.buttons != comp.prev_buttons) {
+                    comp_handle_mouse(&comp, mev.buttons, dx, dy, scroll);
+                    dx = dy = scroll = 0;
+                }
             }
+            if (dx || dy || scroll)
+                comp_handle_mouse(&comp, comp.prev_buttons, dx, dy, scroll);
         }
 
         /* Poll PTY masters for ALL open terminal windows */
@@ -739,12 +874,7 @@ next_poll:
                 activity = 1;
         }
 
-        /* Runtime-pref poke — once per wall-clock second (the loop is
-         * event-paced now, so an iteration counter would drift with
-         * activity). compositor.c re-reads theme/wallpaper/night-light fresh
-         * every composite pass regardless of this bookkeeping — this exists
-         * only to wake the loop promptly when a background Settings change
-         * happens, so it doesn't sit unrendered until other activity. */
+        /* Pick up live preferences including the accent, once per second. */
         {
             struct timespec mono;
             clock_gettime(CLOCK_MONOTONIC, &mono);
@@ -753,108 +883,95 @@ next_poll:
             clock_counter = (int)mono.tv_sec;
         }
         {
-            glyph_theme_reload_prefs();
-            static int p_light = -1, p_wp = -1, p_nl = -1;
-            int lt = glyph_theme_light();
-            int wp = glyph_theme_wallpaper();
-            int nl = glyph_theme_night_light();
-            if (p_light != -1 &&
-                (lt != p_light || wp != p_wp || nl != p_nl)) {
-                comp.full_redraw = 1;
-                activity = 1;
+            glyph_theme_t before = g_glyph_theme;
+            glyph_theme_load();
+            int picture_changed = strcmp(before.picture,g_glyph_theme.picture);
+            if (picture_changed || before.wallpaper != glyph_theme_wallpaper() ||
+                (before.light != glyph_theme_light() && !g_glyph_theme.picture[0] &&
+                 glyph_theme_wallpaper() == 0)) {
+                free(comp.wallpaper.pixels);
+                load_wallpaper(&comp.wallpaper);
+                comp_fit_wallpaper(&comp);
             }
-            p_light = lt; p_wp = wp; p_nl = nl;
+            if (memcmp(&before,&g_glyph_theme,sizeof(before)))
+                lumen_server_theme_changed();
+            if (before.light != glyph_theme_light() || before.accent != THEME_ACCENT ||
+                before.glass != g_glyph_theme.glass ||
+                before.wallpaper != glyph_theme_wallpaper() || picture_changed ||
+                before.night_light != glyph_theme_night_light()) {
+                for (int i = 0; i < comp.nwindows; ++i)
+                    glyph_window_mark_all_dirty(comp.windows[i]);
+                comp.full_redraw = 1;
+            }
         }
 clock_done:
 
-        /* Composite and cursor update */
-        if (activity) {
-            if (mouse_only && !comp.full_redraw &&
-                !comp.dnd_active) {
-                /* Mouse moved but nothing else changed — just relocate cursor.
-                 * save-under handles erasing the old position on the FB.
-                 * Discard any cursor-movement dirty rects so the next frame
-                 * with real content changes doesn't carry stale rects. */
-                comp.ndirty = 0;
-                glyph_cursor_hide();
-                glyph_cursor_show(comp.cursor_x, comp.cursor_y);
-                syscall(515, 0L);   /* present cursor move (no-op on direct FB) */
-            } else {
-                glyph_cursor_hide();
-                comp_composite(&comp);
-                glyph_cursor_show(comp.cursor_x, comp.cursor_y);
-                syscall(515, 0L);   /* present frame */
-            }
+        /* A key delivered to a proxy, a clipboard reply or an unchanged
+         * surface is activity, but none by itself is a display update. */
+        int animating = comp_has_anim(&comp);
+        struct timespec start;
+        if (animating) clock_gettime(CLOCK_MONOTONIC, &start);
+        /* Only the screenshot effect covers the whole screen. Window
+         * animation damage includes both the lift and the final position. */
+        int shot = screenshot_active();
+        if (shot || had_screenshot) comp.repaint = 1;
+        had_screenshot = shot;
+        int moved = cursor_x != comp.cursor_x || cursor_y != comp.cursor_y;
+        int redraw = animating || comp.full_redraw || comp.repaint || comp.ndirty || comp.preview_dirty;
+        for (int i = 0; !redraw && i < comp.nwindows; ++i) {
+            glyph_window_t *w = comp.windows[i];
+            redraw = w->visible && w->presented && w->has_dirty;
         }
-
-        /* Second PTY read pass — after compositing, the shell has had
-         * time to run (sched_tick during composite's FB writes).  This
-         * catches output that wasn't ready during the first pass. */
-        if (activity) {
-            for (int wi = 0; wi < comp.nwindows; wi++) {
-                glyph_window_t *win = comp.windows[wi];
-                if (win->tag < 0) continue;
-                int mfd = win->tag;
-                int late = 0;
-                while ((n = read(mfd, pty_buf, sizeof(pty_buf))) > 0) {
-                    terminal_write(win, pty_buf, (int)n);
-                    late = 1;
-                }
-                if (late) {
-                    glyph_cursor_hide();
-                    comp_composite(&comp);
-                    glyph_cursor_show(comp.cursor_x, comp.cursor_y);
-                    syscall(515, 0L);   /* present late PTY output */
-                }
-            }
+        if (moved || redraw) {
+            glyph_cursor_hide();
+            int presented = redraw && comp_composite(&comp);
+            show_cursor(&comp);
+            if (moved || presented) syscall(515, 0L);
         }
-
-        /* Drive window open animations: force frames at ~60fps while any
-         * window is mid-open. One extra composite when the last animation
-         * just finished so the window's final (full chrome) frame lands. */
-        {
-            int animating = comp_has_anim(&comp);
-            if (animating || was_animating) {
-                comp.full_redraw = 1;
-                glyph_cursor_hide();
-                comp_composite(&comp);
-                glyph_cursor_show(comp.cursor_x, comp.cursor_y);
-                syscall(515, 0L);
-                was_animating = animating;
-                if (animating) {
-                    struct timespec a = { 0, 16000000 };  /* ~60fps */
-                    nanosleep(&a, NULL);
-                    continue;
-                }
+        if (!activity || animating) {
+            /* A new input, client frame or PTY byte interrupts even the
+             * short animation wait. Do not sleep through the next key. */
+            int timeout = 250;
+            if (animating) {
+                struct timespec end;
+                clock_gettime(CLOCK_MONOTONIC, &end);
+                long elapsed = (end.tv_sec-start.tv_sec)*1000000000L + end.tv_nsec-start.tv_nsec;
+                if (elapsed >= 16000000) continue;
+                timeout = elapsed >= 0 ? 16 - elapsed/1000000 : 16;
             }
-        }
-
-        /* Idle: block on every input source instead of a 16 ms sleep-poll
-         * cycle (the old loop woke 60x/sec doing read/waitpid/poll syscalls
-         * on an idle desktop).  Any keyboard byte, mouse packet, new client
-         * connection, client message, or PTY output wakes the loop instantly
-         * — better latency than the sleep, ~0 idle CPU.  The 250 ms cap keeps
-         * the once-a-second clock/prefs check honest. */
-        if (!activity) {
             struct pollfd pfds[8 + LUMEN_MAX_CLIENTS + MAX_WINDOWS];
             int npf = 0;
             pfds[npf++] = (struct pollfd){ .fd = 0, .events = POLLIN };
             if (mouse_fd >= 0)
                 pfds[npf++] = (struct pollfd){ .fd = mouse_fd, .events = POLLIN };
-            if (lumen_srv_fd >= 0) {
-                pfds[npf++] = (struct pollfd){ .fd = lumen_srv_fd, .events = POLLIN };
-                int cfds[LUMEN_MAX_CLIENTS];
-                int nc = lumen_server_collect_fds(cfds, LUMEN_MAX_CLIENTS);
-                for (int ci = 0; ci < nc; ci++)
-                    pfds[npf++] = (struct pollfd){ .fd = cfds[ci], .events = POLLIN };
-            }
+            pfds[npf++] = manager;
+            pfds[npf++] = (struct pollfd){ .fd = display, .events = POLLIN };
+            int cfds[LUMEN_MAX_CLIENTS];
+            int nc = lumen_server_collect_fds(cfds, LUMEN_MAX_CLIENTS);
+            for (int ci = 0; ci < nc; ci++)
+                pfds[npf++] = (struct pollfd){ .fd = cfds[ci], .events = POLLIN };
             for (int wi = 0; wi < comp.nwindows; wi++)
                 if (comp.windows[wi]->tag >= 0)
                     pfds[npf++] = (struct pollfd){ .fd = comp.windows[wi]->tag,
                                                    .events = POLLIN };
-            poll(pfds, (nfds_t)npf, 250);
+            poll(pfds, (nfds_t)npf, timeout);
         }
     }
 
+    glyph_cursor_hide();
+    draw_fill_rect(&comp.fb,0,0,fb_w,fb_h,0x101320);
+    syscall(515,0L);
+    /* Stop listening BEFORE closing panel connections. Otherwise a panel
+     * can reconnect to a server no longer accepting hellos and see a
+     * broken handshake instead of a retryable refusal. Vigil gates the
+     * next greeter on the whole login, not the lifetime of this fd. */
+    close(display);
+    int pending = end_clients(&comp,dropdown_win,reviewed);
+    if (!reviewed) return 1;
+    /* Never forge a clean direct wait. A reviewed logout with outstanding
+     * work transfers completion to the supervisor's login scope. */
+    if (pending) return 124;
+    if (write(s_lock_fd,"S",1) != 1) return 1;
+    dprintf(2,"[LUMEN] signed out\n");
     return 0;
 }

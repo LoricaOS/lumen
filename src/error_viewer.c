@@ -12,6 +12,7 @@
 
 #define ERROR_LOG_PATH "/run/vigil-errors.log"
 #define ERROR_LOG_MAX  4096
+enum { VIEW_W = 620, VIEW_H = 320 };
 
 static char s_log[ERROR_LOG_MAX];
 static size_t s_log_len;
@@ -28,28 +29,58 @@ viewer_close(glyph_window_t *win)
 }
 
 static void
+viewer_key(glyph_window_t *win, char key)
+{
+    if (key == 27) viewer_close(win);
+    else if (key == 12 && s_comp->launches.count) { /* Ctrl+L */
+        glyph_failures_clear(&s_comp->launches);
+        if (!s_log_len) viewer_close(win);
+        else glyph_window_mark_all_dirty(win);
+    }
+}
+
+static void
 viewer_render(glyph_window_t *win)
 {
     surface_t *s = &win->surface;
-    int x = GLYPH_BORDER_WIDTH + 20;
-    int y = GLYPH_BORDER_WIDTH + GLYPH_TITLEBAR_HEIGHT + 18;
-    int bottom = y + win->client_h - 24;
+    int width = win->client_w;
+    int x = GLYPH_BORDER_WIDTH + 20*width/VIEW_W;
+    int y = GLYPH_BORDER_WIDTH + GLYPH_TITLEBAR_HEIGHT + 18*width/VIEW_W;
+    int bottom = y + win->client_h - 24*width/VIEW_W;
+    int font = 13*width/VIEW_W;
 
     draw_fill_rect(s, GLYPH_BORDER_WIDTH,
                    GLYPH_BORDER_WIDTH + GLYPH_TITLEBAR_HEIGHT,
-                   win->client_w, win->client_h, 0x00151824);
+                   win->client_w, win->client_h, glyph_glass(THEME_SURFACE, GLYPH_GLASS_BODY));
     if (g_font_ui) {
-        font_draw_text(s, g_font_ui, 17, x, y,
-                       "A desktop component failed", 0x00FFB070);
-        font_draw_text(s, g_font_ui, 13, x, y + 26,
-                       "The failure log is preserved below.", 0x0099A2B5);
+        font_draw_text(s, g_font_ui, 17*width/VIEW_W, x, y,
+                       "A desktop component failed", THEME_WARN);
+        font_draw_text(s, g_font_ui, font, x, y + 26*width/VIEW_W,
+                       s_comp->launches.count ? "Esc dismisses · Ctrl+L clears this desktop's app failures" :
+                       "Esc dismisses · Service history stays with Vigil", glyph_glass_muted());
     }
-    y += 62;
+    y += 62*width/VIEW_W;
 
-    /* Draw the newest complete lines that fit. The log format is deliberately
-     * one event per line, so no scrolling widget or second text model is needed. */
-    int line_h = 18;
+    /* Read app history from the parent ledger, never from service text.
+     * Dismissal retains the snapshot; clearing it leaves Vigil untouched. */
+    int line_h = 18*width/VIEW_W;
+    if (line_h <= 0 || y >= bottom) return;
     int max_lines = (bottom - y) / line_h;
+    int available = s_log_len ? max_lines / 2 : max_lines;
+    int count = (int)s_comp->launches.count;
+    for (int i = count > available ? count - available : 0; i < count; ++i) {
+        const glyph_failure_t *f = &s_comp->launches.failures[i];
+        char line[112];
+        snprintf(line,sizeof(line),"App · %s: %s %d",f->app,f->reason,f->number);
+        if (!strcmp(f->app,"gui-installer") && strcmp(f->reason,"start"))
+            strcpy(line,!strcmp(f->reason,"exit") && f->number == 1 ?
+                   "Setup: Check the live admin password and reopen Setup to try again." :
+                   "Setup: Installer stopped unexpectedly. Check the disk before booting it.");
+        if (g_font_mono) font_draw_text(s,g_font_mono,font,x,y,line,THEME_TEXT);
+        else draw_text_t(s,x,y,line,THEME_TEXT);
+        y += line_h;
+    }
+    max_lines = (bottom - y) / line_h;
     const char *lines[16];
     int nlines = 0;
     const char *p = s_log;
@@ -71,9 +102,9 @@ viewer_render(glyph_window_t *win)
         memcpy(line, lines[i], len);
         line[len] = '\0';
         if (g_font_mono)
-            font_draw_text(s, g_font_mono, 13, x, y, line, 0x00D8DCE8);
+            font_draw_text(s, g_font_mono, font, x, y, line, THEME_TEXT);
         else
-            draw_text_t(s, x, y, line, 0x00D8DCE8);
+            draw_text_t(s, x, y, line, THEME_TEXT);
         y += line_h;
     }
 }
@@ -82,24 +113,30 @@ static void
 show_viewer(compositor_t *comp)
 {
     if (!s_window) {
-        s_window = glyph_window_create("Error Viewer", 620, 320);
+        int width = VIEW_W, height = VIEW_H;
+        comp_adapt_size(comp,&width,&height);
+        s_window = glyph_window_create("Error Viewer", width, height);
         if (!s_window) return;
         s_window->on_render = viewer_render;
         s_window->on_close = viewer_close;
-        s_window->x = (comp->fb.w - s_window->surf_w) / 2;
-        s_window->y = (comp->fb.h - s_window->surf_h) / 2;
+        s_window->on_key = viewer_key;
+        s_window->glass_pixels = 1;
+        comp_place_window(comp, s_window);
         s_comp = comp;
-        comp_add_window(comp, s_window);
+        if (!comp_add_window(comp, s_window)) {
+            glyph_window_destroy(s_window);
+            s_window = NULL;
+            return;
+        }
     } else {
-        comp_raise_window(comp, s_window);
+        comp_activate_window(comp, s_window->gid);
     }
     glyph_window_mark_all_dirty(s_window);
     comp->full_redraw = 1;
 }
 
 void
-error_viewer_report(compositor_t *comp, const char *component,
-                    const char *detail)
+error_viewer_report(compositor_t *comp, const char *component, const char *detail)
 {
     char line[256];
     int n = snprintf(line, sizeof(line), "%s: %s\n",
@@ -118,6 +155,12 @@ error_viewer_report(compositor_t *comp, const char *component,
     s_log[s_log_len] = '\0';
     dprintf(2, "[LUMEN-ERROR] %s", line);
     show_viewer(comp);
+}
+
+void
+error_viewer_app(compositor_t *comp, const glyph_failure_t *failure)
+{
+    if (failure) show_viewer(comp);
 }
 
 void

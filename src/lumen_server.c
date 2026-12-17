@@ -7,15 +7,20 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
+#include <time.h>
 #include <sys/socket.h>
-#include <sys/un.h>
 #include <sys/mman.h>
-#include <sys/stat.h>
 
 #include <glyph.h>
 #include "compositor.h"
+#include "client_damage.h"
 #include "lumen_server.h"
+#include "error_viewer.h"
+#include "menu.h"
+#include "switcher.h"
 #include "lumen_proto.h"
+#include <panel_theme.h>
 #include <lumen_client.h>   /* lumen_read_full (large SET_MENU body) */
 
 /* LUMEN_MAX_CLIENTS lives in lumen_server.h (main.c sizes its idle-poll
@@ -26,12 +31,16 @@ typedef struct proxy_window proxy_window_t;
 
 typedef struct {
     int             fd;
+    uint64_t        attempt;    /* verified at accept; never re-resolve by PID */
     proxy_window_t *windows[LUMEN_MAX_WINDOWS_PER_CLIENT];
     int             nwindows;
     uint32_t        next_id;
     int             is_panel;   /* created a panel (the dock) → gets the window list */
     int             is_shell;   /* created a top-anchored panel (the desktop
                                   * shell) → gets LUMEN_EV_MENU_STATE pushes */
+    int             shell_peer; /* verified Vigil child, not inferred from panel shape */
+    unsigned        menu_target; /* desktop gid at the last explicit activation */
+    lumen_set_menu_t last_menu;
 } lumen_client_t;
 
 struct proxy_window {
@@ -40,7 +49,10 @@ struct proxy_window {
     uint32_t        id;
     int             memfd;
     void           *shared;
-    int             has_menu;   /* client published a top-bar app menu */
+    int             left_down;
+    int             modified;
+    int             navigating;
+    unsigned        nav_focus;   /* focused window at Alt+/; zero for the desktop */
     lumen_set_menu_t menu;      /* shown in the top bar while focused */
     unsigned        anchor;     /* LUMEN_PANEL_* — only meaningful for panels,
                                  * remembered so RESIZE_SELF (dropdown grow/
@@ -49,47 +61,43 @@ struct proxy_window {
 
 static lumen_client_t *s_clients[LUMEN_MAX_CLIENTS];
 static int              s_ncli;
-static lumen_invoke_fn  s_invoke_fn;
 
-void lumen_server_set_invoke_handler(lumen_invoke_fn fn) { s_invoke_fn = fn; }
+static void panel_theme(int fd)
+{
+    lumen_panel_theme_t snapshot = glyph_panel_snapshot();
+    lumen_msg_hdr_t hdr = { LUMEN_EV_PANEL_THEME, sizeof(snapshot) };
+    if (!lumen_write_full(fd,&hdr,sizeof(hdr)))
+        lumen_write_full(fd,&snapshot,sizeof(snapshot));
+}
 
 /* ── Proxy window callbacks ─────────────────────────────────────────── */
 
-static void proxy_on_render(glyph_window_t *win)
+static int request_close(proxy_window_t *pw)
 {
-    /* Chromeless proxy windows composite directly from the shared buffer
-     * (win->blit_src aliases pw->shared) — there is no surface.buf to copy
-     * into, so rendering is a no-op. */
-    if (win->blit_src)
-        return;
-
-    proxy_window_t *pw = win->priv;
-    int client_w  = win->client_w;
-    int client_h  = win->client_h;
-    int surf_pitch = win->surface.pitch;
-
-    /* Chromeless panels: surface IS the client area (no titlebar/border).
-     * Regular windows: blit into the inset client region. */
-    int oy = win->chromeless ? 0 : (GLYPH_TITLEBAR_HEIGHT + GLYPH_BORDER_WIDTH);
-    int ox = win->chromeless ? 0 : GLYPH_BORDER_WIDTH;
-
-    uint32_t *dst = win->surface.buf + oy * surf_pitch + ox;
-    const uint32_t *src = pw->shared;
-
-    for (int row = 0; row < client_h; row++)
-        memcpy(dst + row * surf_pitch,
-               src + row * client_w,
-               (size_t)client_w * sizeof(uint32_t));
+    /* Never spin waiting for a stalled reader or start a timer after a
+     * failed write. A partial frame is not a usable event stream. */
+    struct {
+        lumen_msg_hdr_t hdr;
+        lumen_close_request_t ev;
+    } frame = {{LUMEN_EV_CLOSE_REQUEST, sizeof(frame.ev)}, {pw->id}};
+    ssize_t n = write(pw->client->fd, &frame, sizeof(frame));
+    if (n > 0 && (size_t)n != sizeof(frame)) {
+        close(pw->client->fd);
+        pw->client->fd = -1; /* discard proxies at next tick, outside the callback */
+    }
+    return n == (ssize_t)sizeof(frame);
 }
 
 static void proxy_on_close(glyph_window_t *win)
 {
-    proxy_window_t *pw = win->priv;
-    lumen_msg_hdr_t hdr = { LUMEN_EV_CLOSE_REQUEST,
-                             sizeof(lumen_close_request_t) };
-    lumen_close_request_t ev = { pw->id };
-    write(pw->client->fd, &hdr, sizeof(hdr));
-    write(pw->client->fd, &ev,  sizeof(ev));
+    request_close(win->priv);
+}
+
+/* The callback is private to this unit and installed on every proxy.
+ * Built-in windows can have an unrelated priv, including a terminal. */
+static proxy_window_t *proxy_for_window(glyph_window_t *win)
+{
+    return win && win->on_close == proxy_on_close ? win->priv : NULL;
 }
 
 static void proxy_on_key(glyph_window_t *win, char key)
@@ -135,17 +143,26 @@ static void send_mouse_event(proxy_window_t *pw, int win_x, int win_y,
 
 static void proxy_on_mouse_down(glyph_window_t *win, int x, int y)
 {
-    send_mouse_event(win->priv, x, y, 1, LUMEN_MOUSE_DOWN);
+    proxy_window_t *pw = win->priv;
+    if (pw->anchor == LUMEN_PANEL_TOP) {
+        pw->navigating = 0;
+        pw->client->menu_target = pw->client->last_menu.window_id;
+    }
+    pw->left_down = 1;
+    send_mouse_event(pw, x, y, 1, LUMEN_MOUSE_DOWN);
 }
 
 static void proxy_on_mouse_move(glyph_window_t *win, int x, int y)
 {
-    send_mouse_event(win->priv, x, y, 0, LUMEN_MOUSE_MOVE);
+    proxy_window_t *pw = win->priv;
+    send_mouse_event(pw, x, y, pw->left_down, LUMEN_MOUSE_MOVE);
 }
 
 static void proxy_on_mouse_up(glyph_window_t *win, int x, int y)
 {
-    send_mouse_event(win->priv, x, y, 0, LUMEN_MOUSE_UP);
+    proxy_window_t *pw = win->priv;
+    pw->left_down = 0;
+    send_mouse_event(pw, x, y, 0, LUMEN_MOUSE_UP);
 }
 
 /* Right-button press: same DOWN event, buttons=2 (clients that only
@@ -178,9 +195,8 @@ static void dnd_client_xy(proxy_window_t *pw, int win_x, int win_y,
 
 void lumen_proxy_send_drag_over(glyph_window_t *win, int x, int y, uint8_t op)
 {
-    if (!win || !win->priv) return;
-    proxy_window_t *pw = win->priv;
-    if (win->on_render != proxy_on_render) return;
+    proxy_window_t *pw = proxy_for_window(win);
+    if (!pw) return;
     lumen_msg_hdr_t hdr = { LUMEN_EV_DRAG_OVER, sizeof(lumen_drag_over_t) };
     lumen_drag_over_t ev;
     memset(&ev, 0, sizeof(ev));
@@ -193,9 +209,8 @@ void lumen_proxy_send_drag_over(glyph_window_t *win, int x, int y, uint8_t op)
 
 void lumen_proxy_send_drag_leave(glyph_window_t *win)
 {
-    if (!win || !win->priv) return;
-    proxy_window_t *pw = win->priv;
-    if (win->on_render != proxy_on_render) return;
+    proxy_window_t *pw = proxy_for_window(win);
+    if (!pw) return;
     lumen_msg_hdr_t hdr = { LUMEN_EV_DRAG_LEAVE, sizeof(lumen_drag_leave_t) };
     lumen_drag_leave_t ev = { pw->id };
     write(pw->client->fd, &hdr, sizeof(hdr));
@@ -205,9 +220,8 @@ void lumen_proxy_send_drag_leave(glyph_window_t *win)
 void lumen_proxy_send_drop(glyph_window_t *win, int x, int y, uint8_t op,
                            const char *path)
 {
-    if (!win || !win->priv) return;
-    proxy_window_t *pw = win->priv;
-    if (win->on_render != proxy_on_render) return;
+    proxy_window_t *pw = proxy_for_window(win);
+    if (!pw) return;
     lumen_msg_hdr_t hdr = { LUMEN_EV_DROP, sizeof(lumen_drop_event_t) };
     lumen_drop_event_t ev;
     memset(&ev, 0, sizeof(ev));
@@ -223,9 +237,12 @@ void lumen_proxy_send_drop(glyph_window_t *win, int x, int y, uint8_t op,
 
 void lumen_proxy_notify_focus(glyph_window_t *win, int focused)
 {
-    if (!win || !win->priv) return;
-    proxy_window_t *pw = win->priv;
-    if (win->on_render != proxy_on_render) return;
+    proxy_window_t *pw = proxy_for_window(win);
+    if (!pw) return;
+    if (!focused && pw->anchor == LUMEN_PANEL_TOP) {
+        pw->navigating = 0;
+        pw->client->menu_target = 0;
+    }
     lumen_msg_hdr_t hdr = { LUMEN_EV_FOCUS, sizeof(lumen_focus_event_t) };
     lumen_focus_event_t ev;
     memset(&ev, 0, sizeof(ev));
@@ -285,9 +302,7 @@ static glyph_window_t *make_chromeless_window(int w, int h, int want_surface)
 /* Window style for handle_create_common */
 #define WSTYLE_NORMAL     0  /* chrome, centered, focused */
 #define WSTYLE_PANEL      1  /* chromeless, bottom-anchored, never focused */
-#define WSTYLE_FULLSCREEN 2  /* chromeless, fb-sized at 0,0, focused;
-                              * frosted=1 so key-color pixels show the
-                              * desktop through frosted glass (launcher) */
+#define WSTYLE_FULLSCREEN 2  /* chromeless, fb-sized at 0,0, focused */
 
 /* Build a proxy_window + glyph_window, register with compositor, send the
  * lumen_window_created_t reply with SCM_RIGHTS memfd. style selects
@@ -295,9 +310,10 @@ static glyph_window_t *make_chromeless_window(int w, int h, int want_surface)
  * only matters when style == WSTYLE_PANEL. */
 static int handle_create_common(compositor_t *comp, lumen_client_t *cli,
                                 int w, int h, const char *title, int style,
-                                int resizable, int ontop, unsigned anchor)
+                                unsigned flags, unsigned anchor)
 {
-    if (cli->nwindows >= LUMEN_MAX_WINDOWS_PER_CLIENT)
+    if (cli->nwindows >= LUMEN_MAX_WINDOWS_PER_CLIENT || comp->nwindows == MAX_WINDOWS ||
+        !cli->next_id || comp->next_gid == UINT32_MAX)
         goto err_reply;
 
     if (style == WSTYLE_FULLSCREEN) {
@@ -350,9 +366,7 @@ static int handle_create_common(compositor_t *comp, lumen_client_t *cli,
          * fullscreen launcher avoids a ~4 MB buffer plus the alloc churn. */
         pw->win = make_chromeless_window(w, h, 0 /* want_surface */);
         if (pw->win) {
-            /* Both the dock panel and the fullscreen launcher render as
-             * frosted glass: key-color (C_TERM_BG) pixels show the blurred,
-             * tinted desktop through the surface. */
+            /* Panels and fullscreen clients can use the same backdrop. */
             pw->win->frosted = 1;
             pw->win->blit_src = pw->shared;
         }
@@ -368,14 +382,16 @@ static int handle_create_common(compositor_t *comp, lumen_client_t *cli,
     }
 
     /* Chromeless panels/launcher can't resize; only chromed windows opt in. */
-    pw->win->resizable = (resizable && !pw->win->chromeless) ? 1 : 0;
+    pw->win->resizable = (flags & LUMEN_WIN_FLAG_RESIZABLE) && !pw->win->chromeless;
+    pw->win->glass_pixels = !!(flags & LUMEN_WIN_FLAG_GLASS);
     /* Panels are system chrome (the dock) — always on top; regular windows
      * opt in via LUMEN_WIN_FLAG_ONTOP. The fullscreen launcher stays normal. */
-    pw->win->always_on_top = (style == WSTYLE_PANEL || ontop) ? 1 : 0;
+    pw->win->always_on_top = style == WSTYLE_PANEL || (flags & LUMEN_WIN_FLAG_ONTOP);
     if (style == WSTYLE_PANEL) {
-        if (anchor == LUMEN_PANEL_TOP)
+        if (anchor == LUMEN_PANEL_TOP) {
             cli->is_shell = 1;  /* the desktop shell wants focused-menu pushes */
-        else
+            memset(&cli->last_menu, 0, sizeof(cli->last_menu));
+        } else
             cli->is_panel = 1; /* the dock wants the window list */
     }
 
@@ -385,27 +401,22 @@ static int handle_create_common(compositor_t *comp, lumen_client_t *cli,
     pw->win->presented     = 0;
 
     pw->win->priv          = pw;
-    pw->win->on_render     = proxy_on_render;
     pw->win->on_close      = proxy_on_close;
     pw->win->on_mouse_down  = proxy_on_mouse_down;
     pw->win->on_mouse_move  = proxy_on_mouse_move;
     pw->win->on_mouse_up    = proxy_on_mouse_up;
     pw->win->on_mouse_rdown = proxy_on_mouse_rdown;
     pw->win->on_mouse_wheel = proxy_on_mouse_wheel;
-    /* Panels never receive keyboard input — leave on_key NULL so the
-     * compositor's key dispatch falls through. */
+    /* Panels never own focus or receive ordinary typing. Alt+/ is
+     * routed explicitly to the verified shell, not via on_key. */
     if (style != WSTYLE_PANEL)
         pw->win->on_key = proxy_on_key;
 
     if (style == WSTYLE_PANEL && anchor == LUMEN_PANEL_TOP) {
-        /* Top-anchored, horizontally centered on its own requested width
-         * (the desktop shell's top bar — narrow at rest so the compositor's
-         * uniform frosted-panel tint, which covers this window's whole
-         * footprint, doesn't tint a margin band the bar never occupied;
-         * full-width while a dropdown/toast needs the room, which centers
-         * to x=0 for free). Flush to the true top (y=0). */
+        /* Keep the same top inset while a popup is open. C_PANEL_CLEAR
+         * leaves unused parts of the expanded panel untouched. */
         pw->win->x = (comp->fb.w - pw->win->surf_w) / 2;
-        pw->win->y = 0;
+        pw->win->y = BAR_MARGIN_TOP;
     } else if (style == WSTYLE_PANEL) {
         /* Bottom-anchored, horizontally centered. Margin matches old dock. */
         pw->win->x = (comp->fb.w - pw->win->surf_w) / 2;
@@ -414,27 +425,11 @@ static int handle_create_common(compositor_t *comp, lumen_client_t *cli,
         pw->win->x = 0;
         pw->win->y = 0;
     } else {
-        pw->win->x = (comp->fb.w - pw->win->surf_w) / 2;
-        pw->win->y = (comp->fb.h - pw->win->surf_h) / 2;
+        comp_place_window(comp, pw->win);
     }
 
     comp_add_window(comp, pw->win);
-    /* Panels must not steal focus (no keyboard, no chrome). */
-    if (style == WSTYLE_PANEL) {
-        pw->win->focused_window = 0;
-        /* comp_add_window set focused = pw->win; restore prior focus. */
-        glyph_window_t *new_focus = NULL;
-        for (int i = comp->nwindows - 2; i >= 0; i--) {
-            if (comp->windows[i]->visible && !comp->windows[i]->chromeless) {
-                new_focus = comp->windows[i];
-                break;
-            }
-        }
-        comp->focused = new_focus;
-        if (new_focus) new_focus->focused_window = 1;
-    }
     glyph_window_mark_all_dirty(pw->win);
-    comp->full_redraw = 1;
 
     cli->windows[cli->nwindows++] = pw;
 
@@ -470,10 +465,12 @@ static int handle_create_common(compositor_t *comp, lumen_client_t *cli,
 
     if (sendmsg(cli->fd, &msg, 0) < 0)
         dprintf(2, "[LUMEN-SRV] sendmsg reply failed errno=%d\n", errno);
+    else if (style == WSTYLE_PANEL && pw->win->glass_pixels)
+        panel_theme(cli->fd);
     return 1;
 
 err_reply: {
-        lumen_window_created_t err_data = { (uint32_t)EIO, 0, 0, 0 };
+        lumen_window_created_t err_data = { .status = EIO };
         lumen_msg_hdr_t ehdr = { 0, sizeof(err_data) };
         write(cli->fd, &ehdr,     sizeof(ehdr));
         write(cli->fd, &err_data, sizeof(err_data));
@@ -486,27 +483,29 @@ static int handle_create_window(compositor_t *comp, lumen_client_t *cli,
 {
     int style = (req->flags & LUMEN_WIN_FLAG_FULLSCREEN)
                     ? WSTYLE_FULLSCREEN : WSTYLE_NORMAL;
-    int resizable = (req->flags & LUMEN_WIN_FLAG_RESIZABLE) ? 1 : 0;
-    int ontop     = (req->flags & LUMEN_WIN_FLAG_ONTOP) ? 1 : 0;
-    return handle_create_common(comp, cli, req->width, req->height,
-                                req->title, style, resizable, ontop,
-                                LUMEN_PANEL_BOTTOM);
+    int w = req->width, h = req->height;
+#ifdef LUMEN_WIN_FLAG_ADAPTIVE
+    /* The published 1.x SDK predates this optional flag. */
+    if (style == WSTYLE_NORMAL && (req->flags & LUMEN_WIN_FLAG_ADAPTIVE))
+        comp_adapt_size(comp, &w, &h);
+#endif
+    return handle_create_common(comp, cli, w, h, req->title, style,
+                                req->flags, LUMEN_PANEL_BOTTOM);
 }
 
 static int handle_create_panel(compositor_t *comp, lumen_client_t *cli,
                                  const lumen_create_panel_t *req)
 {
     return handle_create_common(comp, cli, req->width, req->height, NULL,
-                                WSTYLE_PANEL, 0, 0, req->anchor);
+                                WSTYLE_PANEL, req->flags & LUMEN_WIN_FLAG_GLASS, req->anchor);
 }
 
 static int handle_invoke(compositor_t *comp, const lumen_invoke_t *req)
 {
-    if (!s_invoke_fn) return 0;
     char name[33];
     memcpy(name, req->name, 32);
     name[32] = '\0';
-    s_invoke_fn(comp, name);
+    comp_invoke(comp, name);
     return 1;
 }
 
@@ -528,17 +527,25 @@ static int handle_damage(compositor_t *comp, lumen_client_t *cli,
     /* First DAMAGE = first frame is ready → reveal the window (it was
      * created unpresented so its uninitialized buffer never flashed). The
      * 0→1 transition also kicks off the window's open (scale+fade) animation.
-     * Only this reveal needs a full recomposite (the window appears over
-     * everything); a routine frame from an already-presented window goes
-     * through the dirty-rect path — mark_all_dirty makes the compositor
-     * recomposite just this window's region and reuse every other window's
-     * cached blur, instead of re-blurring the whole desktop per app frame. */
+     * Its first paint damages the new footprint like any other frame.
+     * comp_raise_window handles any actual change in stacking order. */
     if (!pw->win->presented) {
         pw->win->presented = 1;
+        if (cli->attempt && glyph_launch_present(&comp->launches,cli->attempt,pw->win->gid))
+            dprintf(2,"[LUMEN] first frame attempt=%llu gid=%u\n",
+                    (unsigned long long)cli->attempt,pw->win->gid);
+        comp->windows_changed = 1;
+        comp_raise_window(comp, pw->win);
         comp_start_open_anim(pw->win);
-        comp->full_redraw = 1;
     }
-    glyph_window_mark_all_dirty(pw->win);
+    if (pw->win->blit_src) {
+        /* Panels and the launcher are direct-mapped, with no local copy. */
+        glyph_window_mark_all_dirty(pw->win);
+    } else {
+        glyph_rect_t r = client_snapshot(pw->win,pw->shared);
+        if (glyph_rect_empty(r)) return pw->win->has_dirty;
+        glyph_window_mark_dirty_rect(pw->win,r);
+    }
     return 1;
 }
 
@@ -561,83 +568,78 @@ static int handle_set_menu(compositor_t *comp, lumen_client_t *cli,
 {
     proxy_window_t *pw = find_proxy(cli, req->window_id);
     if (!pw) return 0;  /* not this client's window — ignore */
-    /* Clamp col_count/item_count defensively (client is untrusted). */
+    if (!memcmp(&pw->menu,req,sizeof(*req))) return 0;
     pw->menu = *req;
-    if (pw->menu.col_count > LUMEN_MENU_MAX_COLS)
-        pw->menu.col_count = LUMEN_MENU_MAX_COLS;
-    for (int c = 0; c < pw->menu.col_count; c++)
-        if (pw->menu.cols[c].item_count > LUMEN_MENU_MAX_ITEMS)
-            pw->menu.cols[c].item_count = LUMEN_MENU_MAX_ITEMS;
-    pw->has_menu = pw->menu.col_count > 0;
-    /* If this window is focused, the top bar's menu just changed — push it.
-     *
-     * An app publishes its menu AFTER creating its window, so the focus change
-     * that created it already pushed the (still empty) state and nothing fires
-     * afterwards: windows_changed covers create/destroy/raise, not "the focused
-     * window's menu changed". The bar therefore never learned about File/Edit
-     * at all. full_redraw alone was enough back when the compositor drew the
-     * bar in-process; the bar is its own client now and only sees pushes. */
+    /* A focused app can publish after its first DAMAGE, without another
+     * stack change. The shell owns the pixels; no full repaint is needed. */
     if (comp->focused == pw->win) {
-        comp->full_redraw = 1;
+        lumen_shell_key(comp,0);
+        for (int i = 0; i < s_ncli; ++i) s_clients[i]->menu_target = 0;
         lumen_server_push_focused_menu(comp);
     }
     return 1;
 }
 
-/* Glyph <= 1.2.2 used an 8x16 fixed menu frame. Keep accepting it while
- * installed apps migrate to the smaller 6x12 frame used by Glyph 1.2.3. */
-#define LEGACY_MENU_MAX_COLS  8
-#define LEGACY_MENU_MAX_ITEMS 16
-typedef struct {
-    char     title[LUMEN_MENU_LABEL_LEN];
-    uint16_t item_count;
-    uint16_t _pad;
-    lumen_menu_item_t items[LEGACY_MENU_MAX_ITEMS];
-} legacy_menu_col_t;
-typedef struct {
-    uint32_t window_id;
-    uint16_t col_count;
-    uint16_t _pad;
-    legacy_menu_col_t cols[LEGACY_MENU_MAX_COLS];
-} legacy_set_menu_t;
-_Static_assert(sizeof(legacy_set_menu_t) == 4360,
-               "legacy menu wire size changed");
-
 /* ── Top-bar app-menu accessors (used by main.c's compositor loop) ────── */
 
-/* Find the external-client proxy that owns a given glyph window, by scanning
- * the client table. Avoids type-punning win->priv, which built-in windows
- * (About, dropdown terminal) may use for their own state. */
-static proxy_window_t *proxy_for_window(glyph_window_t *win)
+int lumen_window_dirty_document(glyph_window_t *win)
 {
-    if (!win) return NULL;
-    for (int i = 0; i < s_ncli; i++) {
-        lumen_client_t *cli = s_clients[i];
-        if (!cli) continue;
-        for (int w = 0; w < cli->nwindows; w++)
-            if (cli->windows[w] && cli->windows[w]->win == win)
-                return cli->windows[w];
+    proxy_window_t *pw = proxy_for_window(win);
+    return pw && pw->modified;
+}
+
+/* Zero selects the whole session. Quit, like sign-out, never queues
+ * another close behind a user's pending review. */
+static int review_changes(compositor_t *comp, uint64_t attempt)
+{
+    for (int i = comp->nwindows-1; i >= 0; --i) {
+        proxy_window_t *pw = proxy_for_window(comp->windows[i]);
+        if (pw && pw->modified && !pw->win->chromeless &&
+            (!attempt || pw->client->attempt == attempt)) {
+            comp_activate_window(comp,pw->win->gid);
+            proxy_on_close(pw->win);
+            dprintf(2,"[LUMEN] review unsaved document\n");
+            return 1;
+        }
     }
-    return NULL;
+    return 0;
 }
 
-/* The focused window's published menu, or NULL if it has none (built-in
- * windows, or clients that never called set_menu). */
-const lumen_set_menu_t *lumen_window_menu(glyph_window_t *win)
+int lumen_review_changes(compositor_t *comp)
 {
-    proxy_window_t *pw = proxy_for_window(win);
-    return (pw && pw->has_menu) ? &pw->menu : NULL;
+    return review_changes(comp,0);
 }
 
-/* Deliver a chosen menu item back to the window's client. */
-void lumen_window_send_menu_invoke(glyph_window_t *win, uint32_t command)
+/* Keep the document focused so its menu remains valid while navigating.
+ * A notification can also expand the panel; height alone must never
+ * divert input. Only an explicit local chord enables navigation. */
+int lumen_shell_key(compositor_t *comp, unsigned key)
 {
-    proxy_window_t *pw = proxy_for_window(win);
-    if (!pw) return;
-    lumen_msg_hdr_t hdr = { LUMEN_EV_MENU_INVOKE, sizeof(lumen_menu_invoke_t) };
-    lumen_menu_invoke_t ev = { pw->id, command };
-    write(pw->client->fd, &hdr, sizeof(hdr));
-    write(pw->client->fd, &ev,  sizeof(ev));
+    unsigned focus = comp->focused ? comp->focused->gid : 0;
+    int accept = key == '\r' || key == '\n' || key == ' ';
+    int navigate = accept || key == '\t' || (key >= 0xf1 && key <= 0xf4);
+    for (int i = 0; i < s_ncli; ++i) {
+        lumen_client_t *cli = s_clients[i];
+        if (!cli->shell_peer || !cli->is_shell || cli->fd < 0) continue;
+        for (int j = 0; j < cli->nwindows; ++j) {
+            proxy_window_t *pw = cli->windows[j];
+            if (pw->anchor != LUMEN_PANEL_TOP || !pw->win->presented) continue;
+            if (!pw->navigating) {
+                if (key != SHELL_MENU_KEY || comp->drag_win || comp->content_drag_win ||
+                    comp->selecting || comp->dnd_active || switcher_active() ||
+                    (comp->focused && comp->focused->tag >= 0)) return 0;
+                pw->navigating = 1;
+                pw->nav_focus = focus;
+            } else if (!navigate || pw->nav_focus != focus || switcher_active()) {
+                lumen_proxy_notify_focus(pw->win,0);
+                return key == 27 || key == SHELL_MENU_KEY;
+            }
+            if (accept) cli->menu_target = cli->last_menu.window_id;
+            proxy_on_key(pw->win,(char)key);
+            return 1;
+        }
+    }
+    return 0;
 }
 
 /* Push the currently-focused window's menu to every is_shell client (the
@@ -647,38 +649,22 @@ void lumen_window_send_menu_invoke(glyph_window_t *win, uint32_t command)
  * the focused window never published a menu — the shell shows nothing. */
 void lumen_server_push_focused_menu(compositor_t *comp)
 {
-    /* windows_changed (this function's trigger, see main.c) fires on far
-     * more than just focus changes — any create/destroy/raise anywhere.
-     * Dedup on the focused window's identity so boot-time window churn
-     * (many unrelated creates) doesn't repeatedly push an unchanged state to
-     * every shell client; only a genuine focus change re-sends. */
-    lumen_set_menu_t state;
-    memset(&state, 0, sizeof(state));
-    const lumen_set_menu_t *m = lumen_window_menu(comp->focused);
-    if (m) {
-        state = *m;
-        proxy_window_t *pw = proxy_for_window(comp->focused);
-        state.window_id = pw ? pw->id : 0;
-    }
-    /* Dedup on the MENU CONTENT, not the focused-window pointer: focus flapping
-     * between two menu-less windows (both empty menus) otherwise re-pushes the
-     * identical 4360-byte frame every windows_changed. That flood (and its
-     * interleave with resize replies) desynced the shell's stream — the top-bar-
-     * click bug. Only a genuine content change is re-sent. */
-    static lumen_set_menu_t s_last;
-    static int s_have = 0;
-    if (s_have && memcmp(&s_last, &state, sizeof(state)) == 0) return;
-    s_last = state;
-    s_have = 1;
-
-    lumen_msg_hdr_t hdr = { LUMEN_EV_MENU_STATE, sizeof(state) };
+    /* Two different apps can both own local window 1. The shell compares
+     * IDs to close its dropdown on focus changes, so send the desktop gid.
+     * A new shell needs the current menu even if the last shell saw it. */
+    proxy_window_t *pw = proxy_for_window(comp->focused);
     for (int i = 0; i < s_ncli; i++) {
         lumen_client_t *cli = s_clients[i];
         if (!cli || !cli->is_shell) continue;
-        /* Large frame (multi-KB) — write_full, else a short write desyncs
-         * the stream (same reasoning as SET_MENU). */
-        if (lumen_write_full(cli->fd, &hdr, sizeof(hdr)) != 0 ||
-            lumen_write_full(cli->fd, &state, sizeof(state)) != 0)
+        unsigned focus = comp->focused ? comp->focused->gid : 0;
+        if (cli->menu_target != focus) cli->menu_target = 0;
+        for (int j = 0; j < cli->nwindows; ++j) {
+            proxy_window_t *panel = cli->windows[j];
+            if (panel->navigating && panel->nav_focus != focus)
+                lumen_proxy_notify_focus(panel->win,0);
+        }
+        if (menu_publish(cli->fd, &cli->last_menu, pw ? pw->win->gid : 0,
+                         pw ? &pw->menu : NULL))
             dprintf(2, "[LUMEN-SRV] push_focused_menu: write errno=%d\n", errno);
     }
 }
@@ -689,12 +675,12 @@ static int handle_drag_start(compositor_t *comp, lumen_client_t *cli,
     proxy_window_t *pw = find_proxy(cli, req->window_id);
     if (!pw) return 0;  /* not this client's window — ignore */
     if (req->op != LUMEN_DND_MOVE && req->op != LUMEN_DND_COPY) return 0;
-    /* Wire strings are fixed-size and may lack the NUL — re-terminate. */
-    char label[64], path[256];
+    /* Labels can be elided. Never act on a truncated path. */
+    if (req->path[0] != '/' || !memchr(req->path,0,sizeof(req->path))) return 0;
+    char label[64];
     memcpy(label, req->label, sizeof(label)); label[sizeof(label) - 1] = '\0';
-    memcpy(path, req->path, sizeof(path));    path[sizeof(path) - 1]   = '\0';
-    if (!path[0]) return 0;
-    comp_dnd_start(comp, pw->win, req->op, label, path);
+    comp_dnd_start(comp, pw->win, req->op, label, req->path);
+    if (comp->dnd_source == pw->win) pw->left_down = 0;
     return 1;
 }
 
@@ -712,7 +698,6 @@ static int handle_destroy_window(compositor_t *comp, lumen_client_t *cli,
         /* comp_remove_window calls glyph_window_destroy(pw->win); after this
          * pw->win is dangling and must not be touched. */
         comp_remove_window(comp, pw->win);
-        comp->full_redraw = 1;
 
         munmap(pw->shared, bufsz);
         close(pw->memfd);
@@ -824,8 +809,8 @@ err: {
  * valid for proxy windows (win->priv is a proxy_window_t). */
 void lumen_proxy_request_resize(glyph_window_t *win, int cw, int ch)
 {
-    if (!win || !win->priv || win->tag >= 0) return;
-    proxy_window_t *pw = win->priv;
+    proxy_window_t *pw = proxy_for_window(win);
+    if (!pw || win->chromeless || !win->resizable) return;
     lumen_msg_hdr_t hdr = { LUMEN_EV_RESIZED, sizeof(lumen_resized_event_t) };
     lumen_resized_event_t ev = { pw->id, (uint32_t)cw, (uint32_t)ch };
     write(pw->client->fd, &hdr, sizeof(hdr));
@@ -841,7 +826,7 @@ void lumen_server_push_window_list(compositor_t *comp)
     int n = 0;
     for (int i = 0; i < comp->nwindows && n < MAX_WINDOWS; i++) {
         glyph_window_t *w = comp->windows[i];
-        if (w->chromeless || (!w->visible && !w->minimized))
+        if (!w->presented || w->chromeless || (!w->visible && !w->minimized))
             continue;
         lumen_window_info_t *it = &items[n++];
         memset(it, 0, sizeof(*it));
@@ -859,6 +844,23 @@ void lumen_server_push_window_list(compositor_t *comp)
         write(cli->fd, &hdr, sizeof(hdr));
         if (n)
             write(cli->fd, items, hdr.len);
+    }
+}
+
+/* One notification per connection. Ordinary clients reload their own
+ * theme. The persistent panel services need the active display values. */
+void lumen_server_theme_changed(void)
+{
+    lumen_msg_hdr_t hdr = { LUMEN_EV_THEME, 0 };
+    for (int i = 0; i < s_ncli; ++i) {
+        lumen_client_t *cli = s_clients[i];
+        if (!cli) continue;
+        for (int j = 0; j < cli->nwindows; ++j) {
+            if (!cli->windows[j]->win->glass_pixels) continue;
+            if (cli->is_panel || cli->is_shell) panel_theme(cli->fd);
+            else lumen_write_full(cli->fd,&hdr,sizeof(hdr));
+            break;
+        }
     }
 }
 
@@ -903,9 +905,15 @@ static int handle_resize_self(compositor_t *comp, lumen_client_t *cli,
     pw->win->blit_src = pw->shared;   /* chromeless: compositor reads this */
     pw->win->client_w = nw; pw->win->client_h = nh;
     pw->win->surf_w   = nw; pw->win->surf_h   = nh;
+    pw->win->surface.w = pw->win->surface.pitch = nw;
+    pw->win->surface.h = nh;
     if (pw->anchor == LUMEN_PANEL_TOP) {
+        if (nh <= BAR_H) {
+            pw->navigating = 0;
+            cli->menu_target = 0;
+        }
         pw->win->x = (comp->fb.w - nw) / 2;  /* re-center on the new width */
-        pw->win->y = 0;
+        pw->win->y = BAR_MARGIN_TOP;
     } else {
         pw->win->x = (comp->fb.w - nw) / 2;  /* re-center like the dock */
         pw->win->y = comp->fb.h - nh - 10;
@@ -978,7 +986,14 @@ static int lumen_server_read(compositor_t *comp, lumen_client_t *cli)
         if (hdr.len != (uint32_t)sizeof(lumen_set_title_t)) return -1;
         lumen_set_title_t req;
         if (lumen_read_full(cli->fd, &req, sizeof(req)) != 0) return -1;
-        return 0;
+        proxy_window_t *pw = find_proxy(cli, req.window_id);
+        if (!pw || pw->win->chromeless) return 0;
+        req.title[sizeof(req.title) - 1] = 0;
+        if (!strcmp(pw->win->title, req.title)) return 0;
+        snprintf(pw->win->title, sizeof(pw->win->title), "%s", req.title);
+        glyph_window_mark_all_dirty(pw->win);
+        comp->windows_changed = 1;
+        return 1;
     }
     case LUMEN_OP_DESTROY_WINDOW: {
         if (hdr.len != (uint32_t)sizeof(lumen_destroy_window_t)) return -1;
@@ -992,6 +1007,23 @@ static int lumen_server_read(compositor_t *comp, lumen_client_t *cli)
         if (lumen_read_full(cli->fd, &req, sizeof(req)) != 0) return -1;
         return handle_create_panel(comp, cli, &req);
     }
+    case LUMEN_OP_MEDIA_VOLUME: {
+        uint32_t level;
+        if (hdr.len != sizeof(level) || lumen_read_full(cli->fd,&level,sizeof(level))) return -1;
+        if (!cli->is_shell || level > 100) return 0;
+        /* The panel doesn't own the session's config. Merge on release,
+         * then let the ordinary theme tick notify clients and redraw. */
+        glyph_theme_t before = g_glyph_theme;
+        glyph_theme_load();
+        g_glyph_theme.media_volume = (int)level;
+        int saved = glyph_theme_save();
+        g_glyph_theme = before;
+        if (!saved) {
+            panel_theme(cli->fd);
+            error_viewer_report(comp,"Media volume","Could not save the playback level.");
+        }
+        return 1;
+    }
     case LUMEN_OP_INVOKE: {
         if (hdr.len != (uint32_t)sizeof(lumen_invoke_t)) return -1;
         lumen_invoke_t req;
@@ -1004,6 +1036,37 @@ static int lumen_server_read(compositor_t *comp, lumen_client_t *cli)
         if (lumen_read_full(cli->fd, &req, sizeof(req)) != 0) return -1;
         return handle_drag_start(comp, cli, &req);
     }
+    case LUMEN_OP_MODIFIED: {
+        lumen_modified_t state;
+        if (hdr.len != sizeof(state) || lumen_read_full(cli->fd,&state,sizeof(state))) return -1;
+        proxy_window_t *pw = find_proxy(cli,state.window_id);
+        if (!pw || pw->modified == !!state.modified) return 0;
+        pw->modified = !!state.modified;
+        glyph_window_mark_all_dirty(pw->win);
+        return 1;
+    }
+    case LUMEN_OP_COPY: {
+        lumen_clip_t clip;
+        if (hdr.len != sizeof(clip) || lumen_read_full(cli->fd,&clip,sizeof(clip))) return -1;
+        proxy_window_t *pw = find_proxy(cli,clip.window_id);
+        if (!pw || comp->focused != pw->win) return 0;
+        if (clip.kind > LUMEN_CLIP_CUT || !memchr(clip.data,0,sizeof(clip.data))) return -1;
+        if (clip.kind && (clip.data[0] != '/' || strlen(clip.data) >= 256)) return -1;
+        comp->clipboard = clip;
+        return 0;
+    }
+    case LUMEN_OP_PASTE: {
+        uint32_t id;
+        if (hdr.len != sizeof(id) || lumen_read_full(cli->fd,&id,sizeof(id))) return -1;
+        proxy_window_t *pw = find_proxy(cli,id);
+        if (!pw || comp->focused != pw->win) return 0;
+        lumen_clip_t reply = comp->clipboard;
+        reply.window_id = id;
+        lumen_msg_hdr_t event = {LUMEN_EV_PASTE,sizeof(reply)};
+        if (lumen_write_full(cli->fd,&event,sizeof(event)) ||
+            lumen_write_full(cli->fd,&reply,sizeof(reply))) return -1;
+        return 0;
+    }
     case LUMEN_OP_SET_ADMIN: {
         if (hdr.len != (uint32_t)sizeof(lumen_set_admin_t)) return -1;
         lumen_set_admin_t req;
@@ -1012,34 +1075,20 @@ static int lumen_server_read(compositor_t *comp, lumen_client_t *cli)
     }
     case LUMEN_OP_SET_MENU: {
         lumen_set_menu_t req;
-        if (hdr.len == (uint32_t)sizeof(req)) {
-            if (lumen_read_full(cli->fd, &req, sizeof(req)) != 0) return -1;
-        } else if (hdr.len == (uint32_t)sizeof(legacy_set_menu_t)) {
-            legacy_set_menu_t old;
-            if (lumen_read_full(cli->fd, &old, sizeof(old)) != 0) return -1;
-            memset(&req, 0, sizeof(req));
-            req.window_id = old.window_id;
-            req.col_count = old.col_count < LUMEN_MENU_MAX_COLS
-                          ? old.col_count : LUMEN_MENU_MAX_COLS;
-            for (int c = 0; c < req.col_count; c++) {
-                memcpy(req.cols[c].title, old.cols[c].title,
-                       sizeof(req.cols[c].title));
-                req.cols[c].item_count =
-                    old.cols[c].item_count < LUMEN_MENU_MAX_ITEMS
-                    ? old.cols[c].item_count : LUMEN_MENU_MAX_ITEMS;
-                memcpy(req.cols[c].items, old.cols[c].items,
-                       req.cols[c].item_count * sizeof(lumen_menu_item_t));
-            }
-        } else {
-            return -1;
-        }
+        if (menu_read(cli->fd, hdr.len, &req)) return -1;
         return handle_set_menu(comp, cli, &req);
     }
     case LUMEN_OP_INVOKE_FOCUSED_MENU: {
         if (hdr.len != (uint32_t)sizeof(lumen_invoke_focused_menu_t)) return -1;
         lumen_invoke_focused_menu_t req;
         if (lumen_read_full(cli->fd, &req, sizeof(req)) != 0) return -1;
-        lumen_window_send_menu_invoke(comp->focused, req.command);
+        proxy_window_t *pw = proxy_for_window(comp->focused);
+        if (!cli->shell_peer || !cli->is_shell || !pw ||
+            !menu_matches(&cli->last_menu,cli->menu_target,pw->win->gid,req.command))
+            return 0;
+        cli->menu_target = 0;
+        if (menu_invoke(pw->client->fd,pw->id,req.command))
+            dprintf(2, "[LUMEN-SRV] menu invoke: write errno=%d\n", errno);
         return 1;
     }
     case LUMEN_OP_RESIZE_BUFFER: {
@@ -1089,10 +1138,7 @@ static void lumen_server_hangup(compositor_t *comp, lumen_client_t *cli)
         close(pw->memfd);
         free(pw);
     }
-    if (cli->nwindows > 0)
-        comp->full_redraw = 1;
-
-    close(cli->fd);
+    if (cli->fd >= 0) close(cli->fd);
 
     for (int i = 0; i < s_ncli; i++) {
         if (s_clients[i] == cli) {
@@ -1103,18 +1149,203 @@ static void lumen_server_hangup(compositor_t *comp, lumen_client_t *cli)
     free(cli);
 }
 
+void lumen_server_disconnect(int reviewed)
+{
+    /* Stay out of the event dispatcher during teardown: no new launches,
+     * lock transitions or blocking reads. Never ask a panel to quit. */
+    for (int i = 0; i < s_ncli; ++i) {
+        lumen_client_t *cli = s_clients[i];
+        if (reviewed && !cli->is_panel && !cli->is_shell)
+            for (int j = 0; j < cli->nwindows; ++j) {
+                proxy_window_t *pw = cli->windows[j];
+                if (!pw->modified) proxy_on_close(pw->win);
+            }
+        close(cli->fd);
+    }
+    /* Do not run normal hangup callbacks: they can refocus another
+     * client and send events. The process exits after its final waits. */
+    s_ncli = 0;
+}
+
+/* Credentials are captured at connect. A matching UID admits a client,
+ * but does NOT link it to a launch. Only bind a pending direct child with
+ * matching executable and parent; helper threads can remain window-only. */
+static int session_peer(compositor_t *comp, int fd, glyph_launch_t **verified, int *shell)
+{
+    *verified = NULL;
+    if (shell) *shell = 0;
+    struct ucred peer;
+    socklen_t len = sizeof(peer);
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) || len != sizeof(peer))
+        return 0;
+    int local = peer.uid == getuid();
+    glyph_launch_t *child = glyph_launch_child(&comp->launches,peer.pid);
+    if (local && !child && peer.uid != 0) return 1;
+    if ((!local && peer.uid != 0) || peer.pid <= 0) return 0;
+
+    /* Only the two system panels and the in-place Disk Utility admin
+     * re-exec may cross this boundary. Require the expected parent too:
+     * an old session's Disk Utility cannot join a new display. */
+    char path[48], exe[258];
+    snprintf(path,sizeof(path),"/proc/%d/exe",peer.pid);
+    FILE *f = fopen(path,"r");
+    if (!f) return local;
+    size_t n = fread(exe,1,sizeof(exe),f);
+    int ok = !ferror(f) && feof(f);
+    fclose(f);
+    if (!ok || n < 2 || n >= sizeof(exe) || memchr(exe,0,n) || exe[n-1]!='\n') return local;
+    exe[n-1] = 0;
+    pid_t parent;
+    if (peer.uid == 0 && (!strcmp(exe,"/bin/lumen-shell") || !strcmp(exe,"/bin/citadel-dock")))
+        parent = 1;
+    else if (child && !strcmp(child->exec,exe) &&
+             (local || !strcmp(exe,"/apps/disk-utility/disk-utility")))
+        parent = getpid();
+    else return local;
+
+    snprintf(path,sizeof(path),"/proc/%d/status",peer.pid);
+    f = fopen(path,"r");
+    if (!f) return local;
+    char line[128], expected[40], uid[40], leader[40];
+    snprintf(expected,sizeof(expected),"PPid:\t%d\n",parent);
+    snprintf(uid,sizeof(uid),"Uid:\t%u\n",(unsigned)peer.uid);
+    snprintf(leader,sizeof(leader),"Tgid:\t%d\n",peer.pid);
+    int match = 0, same_uid = 0, same_leader = 0, live = 0;
+    while (fgets(line,sizeof(line),f)) {
+        if (!strcmp(line,expected)) match = 1;
+        if (!strcmp(line,uid)) same_uid = 1;
+        if (!strcmp(line,leader)) same_leader = 1;
+        if (!strncmp(line,"State:\tR ",9) || !strncmp(line,"State:\tS ",9)) live = 1;
+    }
+    ok = match && !ferror(f);
+    fclose(f);
+    if (shell && ok && parent == 1 && same_uid && same_leader && live)
+        *shell = !strcmp(exe,"/bin/lumen-shell");
+    if (ok && parent != 1 && same_uid && same_leader && live) *verified = child;
+    return local || ok;
+}
+
+/* Revalidate the original binding. Multi-connection apps can be closed
+ * cooperatively, but no one socket proves the whole app stopped replying. */
+static glyph_launch_t *quit_target(compositor_t *comp, int force)
+{
+    glyph_window_t *w = comp->focused;
+    proxy_window_t *pw = proxy_for_window(w);
+    if (!pw || !w->presented || !w->visible || w->minimized || w->chromeless ||
+        !pw->client->attempt) return NULL;
+    glyph_launch_t *child = NULL;
+    for (int i = 0; i < s_ncli; ++i) {
+        lumen_client_t *cli = s_clients[i];
+        if (cli->attempt != pw->client->attempt) continue;
+        if ((force && cli != pw->client) || cli->is_shell || cli->is_panel ||
+            !session_peer(comp,cli->fd,&child,NULL) || !child || child->pid <= 1 ||
+            child->attempt != cli->attempt || child->expected_signal ||
+            !strcmp(child->app,"gui-installer") || !strcmp(child->app,"disk-utility"))
+            return NULL;
+        for (int j = 0; j < cli->nwindows; ++j) {
+            proxy_window_t *p = cli->windows[j];
+            if (!p->win->presented || p->win->chromeless || p->win->admin ||
+                (force && p->modified)) return NULL;
+        }
+        if (force) {
+            /* Don't race a queued reply or hangup. Terminal has a separate
+             * shell/job lifetime which an individual signal can't settle. */
+            struct pollfd fd = { .fd = cli->fd, .events = POLLIN };
+            if (poll(&fd,1,0) != 0 || !strcmp(child->app,"terminal")) return NULL;
+        }
+    }
+    return child;
+}
+
+static uint64_t quit_time(void)
+{
+    struct timespec t;
+    if (clock_gettime(CLOCK_MONOTONIC,&t) || t.tv_sec < 0) return 0;
+    return (uint64_t)t.tv_sec*1000 + t.tv_nsec/1000000;
+}
+
+void lumen_quit_app(compositor_t *comp)
+{
+    if (comp->quit.attempt || comp->confirmed || switcher_active() ||
+        comp->drag_win || comp->content_drag_win || comp->dnd_active) return;
+    glyph_launch_t *child = quit_target(comp,0);
+    if (!child) {
+        dprintf(2,"[LUMEN] quit unavailable\n");
+        return;
+    }
+    if (review_changes(comp,child->attempt)) return;
+    int sent = 0;
+    for (int i = 0; i < s_ncli; ++i) {
+        lumen_client_t *cli = s_clients[i];
+        if (cli->attempt != child->attempt) continue;
+        for (int j = 0; j < cli->nwindows; ++j) {
+            if (!request_close(cli->windows[j])) return;
+            ++sent;
+        }
+    }
+    dprintf(2,"[LUMEN] quit attempt=%llu windows=%d\n",
+            (unsigned long long)child->attempt,sent);
+    uint64_t now = quit_time();
+    if (!now || !sent || !quit_target(comp,1)) return;
+    comp->quit = (quit_watch_t){.attempt=child->attempt,.sent_ms=now,
+                                .pid=child->pid,.gid=comp->focused->gid};
+    strcpy(comp->quit.app,child->app);
+}
+
+void lumen_check_quit(compositor_t *comp)
+{
+    quit_watch_t *q = &comp->quit;
+    int confirmed = comp->confirmed == APP_FORCE_QUIT;
+    if (!q->attempt && !confirmed) return;
+    uint64_t now = quit_time();
+    if (!q->attempt || !q->sent_ms || now < q->sent_ms ||
+        !comp->focused || comp->focused->gid != q->gid ||
+        (confirmed && !q->offered)) {
+        switcher_cancel_quit(comp);
+        return;
+    }
+    /* v2 has no ping. Measure only silence after a complete local Quit.
+     * Never time a save decision, an idle desktop or time in Bastion. */
+    if (now - q->sent_ms < 5000 || (q->offered && !confirmed)) return;
+    glyph_launch_t *child = quit_target(comp,1);
+    if (!child || child->attempt != q->attempt || child->pid != q->pid) {
+        switcher_cancel_quit(comp);
+        return;
+    }
+    if (!confirmed) {
+        if (switcher_active() || comp->drag_win || comp->content_drag_win || comp->dnd_active) {
+            switcher_cancel_quit(comp);
+            return;
+        }
+        q->offered = 1;
+        switcher_confirm(comp,APP_FORCE_QUIT);
+        return;
+    }
+    switcher_cancel_quit(comp);
+    /* The sole waiter is this event loop. A direct child cannot be reaped
+     * and its PID reused between the check and this single positive send. */
+    if (kill(child->pid,SIGKILL) != 0) {
+        error_viewer_report(comp,"Force Quit","Request failed. No retry was sent.");
+        return;
+    }
+    child->expected_signal = SIGKILL;
+    dprintf(2,"[LUMEN] force requested attempt=%llu\n",(unsigned long long)child->attempt);
+}
+
 static void lumen_server_accept_fd(compositor_t *comp, int listen_fd)
 {
-    (void)comp;
-
     int fd = accept(listen_fd, NULL, NULL);
     if (fd < 0) {
         dprintf(2, "[LUMEN-SRV] accept failed: errno=%d\n", errno);
         return;
     }
+    glyph_launch_t *child;
+    int shell;
+    if (!session_peer(comp,fd,&child,&shell) || fcntl(fd, F_SETFL, O_NONBLOCK) < 0) {
+        close(fd);
+        return;
+    }
     dprintf(2, "[LUMEN-SRV] accepted fd=%d\n", fd);
-
-    fcntl(fd, F_SETFL, O_NONBLOCK);
 
     struct pollfd pfd = { .fd = fd, .events = POLLIN };
     int pr = poll(&pfd, 1, 500);
@@ -1139,7 +1370,7 @@ static void lumen_server_accept_fd(compositor_t *comp, int listen_fd)
     reply.magic   = LUMEN_MAGIC;
     reply.version = LUMEN_VERSION;
 
-    if (hello.magic != LUMEN_MAGIC || hello.version != LUMEN_VERSION) {
+    if (!lumen_hello_supported(hello.magic, hello.version)) {
         reply.status = 1;
         write(fd, &reply, sizeof(reply));
         close(fd);
@@ -1159,46 +1390,25 @@ static void lumen_server_accept_fd(compositor_t *comp, int listen_fd)
     lumen_client_t *cli = calloc(1, sizeof(*cli));
     if (!cli) { close(fd); return; }
     cli->fd      = fd;
+    cli->shell_peer = shell;
+    cli->attempt = child ? child->attempt : 0;
+    if (cli->attempt && cli->attempt == comp->quit.attempt)
+        switcher_cancel_quit(comp);
     cli->next_id = 1;
     s_clients[s_ncli++] = cli;
 }
 
-int lumen_server_init(void)
+int lumen_server_init(int fd)
 {
-    int mr = mkdir("/run", 0755);
-    if (mr < 0 && errno != EEXIST)
-        dprintf(2, "[LUMEN-SRV] mkdir(/run) failed: errno=%d\n", errno);
-
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) {
-        dprintf(2, "[LUMEN-SRV] socket(AF_UNIX) failed: errno=%d\n", errno);
-        return -1;
-    }
-
-    unlink("/run/lumen.sock");
-
-    struct sockaddr_un addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sun_family = AF_UNIX;
-    strncpy(addr.sun_path, "/run/lumen.sock",
-            sizeof(addr.sun_path) - 1);
-
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        dprintf(2, "[LUMEN-SRV] bind(/run/lumen.sock) failed: errno=%d\n", errno);
+    /* Bastion reserved the name before login. Start accepting only after
+     * switching identity, with a fresh listener and empty queue each time. */
+    if (fcntl(fd, F_SETFL, O_NONBLOCK) < 0 || listen(fd, 8) < 0) {
+        dprintf(2, "[LUMEN-SRV] display listener failed: errno=%d\n", errno);
         close(fd);
         return -1;
     }
-
-    if (listen(fd, 8) < 0) {
-        dprintf(2, "[LUMEN-SRV] listen failed: errno=%d\n", errno);
-        close(fd);
-        return -1;
-    }
-
-    fcntl(fd, F_SETFL, O_NONBLOCK);
-
     dprintf(2, "[LUMEN-SRV] listening on /run/lumen.sock fd=%d\n", fd);
-    return fd;
+    return 0;
 }
 
 int lumen_server_collect_fds(int *fds, int max)
@@ -1212,26 +1422,26 @@ int lumen_server_collect_fds(int *fds, int max)
 int lumen_server_tick(compositor_t *comp, int listen_fd)
 {
     int dirtied = 0;
+    struct pollfd fds[1 + LUMEN_MAX_CLIENTS];
+    for (int i = s_ncli - 1; i >= 0; --i)
+        if (s_clients[i]->fd < 0) lumen_server_hangup(comp,s_clients[i]);
+    int count = s_ncli;
+    fds[0] = (struct pollfd){ .fd = listen_fd, .events = POLLIN };
+    for (int i = 0; i < count; ++i)
+        fds[i+1] = (struct pollfd){ .fd = s_clients[i]->fd, .events = POLLIN };
+    if (poll(fds, count + 1, 0) <= 0) return 0;
 
-    {
-        struct pollfd pfd = { .fd = listen_fd, .events = POLLIN };
-        if (poll(&pfd, 1, 0) > 0)
-            lumen_server_accept_fd(comp, listen_fd);
+    /* Hangup moves the last client into the vacated slot. Walking backward
+     * means the swapped-in client has already had its turn this frame. */
+    for (int i = count - 1; i >= 0; --i) {
+        if (!fds[i+1].revents) continue;
+        if (comp->quit.attempt && s_clients[i]->attempt == comp->quit.attempt)
+            switcher_cancel_quit(comp);
+        int r = lumen_server_read(comp, s_clients[i]);
+        if (r < 0) lumen_server_hangup(comp, s_clients[i]);
+        if (r > 0) dirtied = 1;
     }
-
-    for (int i = 0; i < s_ncli; ) {
-        struct pollfd pfd = { .fd = s_clients[i]->fd, .events = POLLIN };
-        if (poll(&pfd, 1, 0) > 0) {
-            int r = lumen_server_read(comp, s_clients[i]);
-            if (r < 0) {
-                lumen_server_hangup(comp, s_clients[i]);
-                continue;
-            }
-            if (r > 0)
-                dirtied = 1;
-        }
-        i++;
-    }
-
+    if (fds[0].revents & POLLIN)
+        lumen_server_accept_fd(comp,listen_fd);
     return dirtied;
 }

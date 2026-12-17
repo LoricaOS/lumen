@@ -3,12 +3,19 @@
 #define LUMEN_SERVER_H
 
 #include "compositor.h"
-#include <lumen_proto.h>   /* lumen_set_menu_t (app menu accessors below) */
 
 #define LUMEN_MAX_CLIENTS 8
 
-int lumen_server_init(void);
+int lumen_server_init(int bound_fd);
 int lumen_server_tick(compositor_t *comp, int listen_fd);
+/* Ask the first unsaved document to resolve its close before session exit. */
+int lumen_review_changes(compositor_t *comp);
+int lumen_window_dirty_document(glyph_window_t *win);
+/* Local keyboard only. Neither action is available over INVOKE. */
+void lumen_quit_app(compositor_t *comp);
+void lumen_check_quit(compositor_t *comp);
+/* End this display's connections, without writing to the framebuffer. */
+void lumen_server_disconnect(int reviewed);
 
 /* Fill fds[] with every connected client fd (for the main loop's idle poll —
  * a client frame then wakes the loop instead of waiting out the idle sleep).
@@ -26,31 +33,22 @@ void lumen_proxy_request_resize(glyph_window_t *win, int cw, int ch);
 /* Push the open-window list to the dock (panel clients). The compositor calls
  * this once per frame when comp->windows_changed is set. */
 void lumen_server_push_window_list(compositor_t *comp);
+void lumen_server_theme_changed(void);
 
 /* Push the focused window's menu to the desktop shell (is_shell clients).
  * Same call site/trigger as lumen_server_push_window_list. */
 void lumen_server_push_focused_menu(compositor_t *comp);
+/* Explicit keyboard navigation of the supervised top bar. A zero key
+ * cancels navigation. Returns nonzero if the key belongs to the bar. */
+enum { SHELL_MENU_KEY = 0xf5 }; /* Alt+/; follows the four arrow codes */
+int lumen_shell_key(compositor_t *comp, unsigned key);
 
 /* Drag-and-drop event delivery to proxy windows (called from the
  * compositor while it brokers a drag). x,y are window-local; the
  * helpers convert to client-area coords like mouse events do. */
-/* Top-bar app menu: the focused window's published menu (NULL if none), and a
- * way to deliver a chosen item back to that window's client. Defined in
- * lumen_proto.h (lumen_set_menu_t). */
-const lumen_set_menu_t *lumen_window_menu(glyph_window_t *win);
-void lumen_window_send_menu_invoke(glyph_window_t *win, uint32_t command);
-
 void lumen_proxy_send_drag_over(glyph_window_t *win, int x, int y, uint8_t op);
 void lumen_proxy_send_drag_leave(glyph_window_t *win);
 void lumen_proxy_send_drop(glyph_window_t *win, int x, int y, uint8_t op,
                            const char *path);
-
-/* Register a handler for LUMEN_OP_INVOKE messages.
- * The handler receives the compositor and the requested name.
- * Lumen's main.c registers a dispatcher: "applications" (/bin/applications
- * shell component) is special; every other name resolves through the /apps
- * bundle registry (glyph_apps_find) and spawns the bundle's ELF. */
-typedef void (*lumen_invoke_fn)(compositor_t *comp, const char *name);
-void lumen_server_set_invoke_handler(lumen_invoke_fn fn);
 
 #endif /* LUMEN_SERVER_H */

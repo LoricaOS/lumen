@@ -1,394 +1,261 @@
-/* about.c -- "About LoricaOS" information window for Lumen compositor.
- *
- * Displays system version, hardware info from /proc, and credits.
- * Renders as a frosted Glyph window with labels.
- */
+/* Welcome and system information share one window, including its dock entry. */
 #include "about.h"
-/* Injected by the build from git (exact tag → "1.5.0", else dev-<hash>). */
-#ifndef AEGIS_VERSION
-#define AEGIS_VERSION "untracked"
-#endif
-#include <glyph.h>
-#include <font.h>
-#include <stdlib.h>
-#include <string.h>
+#include "switcher.h"
+#include <apps.h>
+#include <controls.h>
+#include <icons.h>
 #include <stdio.h>
-#include <unistd.h>
-#include <fcntl.h>
+#include <string.h>
 #include <sys/utsname.h>
+#include <unistd.h>
 
-/* ---- System info helpers ---- */
+enum { WIDTH = 456, HEIGHT = 424, HEADER = 86, ROW = 44, PAD = 22 };
+enum { SEARCH, WINDOWS, SETTINGS, INSTALL, DETAILS };
+static const struct { const char *label, *icon; } actions[] = {
+    [SEARCH]   = { "Find apps and windows", "applications" },
+    [WINDOWS]  = { "Switch windows", NULL },
+    [SETTINGS] = { "Personalize your desktop", "settings" },
+    [INSTALL]  = { "Install LoricaOS", "gui-installer" },
+    [DETAILS]  = { "System information", "LoricaOS" }
+};
 
-static int
-read_file_str(const char *path, char *buf, int bufsz)
+static struct {
+    compositor_t *comp;
+    glyph_window_t *window;
+    int welcome, live, selected, pressed;
+    char version[48], cpu[64], memory[48], display[48];
+} panel;
+
+static void system_info(void)
 {
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return -1;
-    int n = (int)read(fd, buf, (size_t)(bufsz - 1));
-    close(fd);
-    if (n < 0) return -1;
-    buf[n] = '\0';
-    /* Strip trailing whitespace */
-    while (n > 0 && (buf[n-1] == '\n' || buf[n-1] == '\r' || buf[n-1] == ' '))
-        buf[--n] = '\0';
-    return n;
-}
-
-/* get_os_version — the actual LoricaOS release version, from
- * /etc/lorica-version (baked in at rootfs-build time from the top-level
- * VERSION file, tools/build-rootfs.sh). Falls back to the compile-time
- * AEGIS_VERSION (lumen's OWN component version, e.g. "1.2.2") only if that
- * file is missing — it used to be the only thing shown here, which drifts
- * from the actual OS version since components release on their own
- * cadence (lumen bumping to fix an internal bug doesn't mean LoricaOS
- * itself shipped a new release). */
-static void
-get_os_version(char *out, int outsz)
-{
-    if (read_file_str("/etc/lorica-version", out, outsz) > 0)
-        return;
-    snprintf(out, outsz, "%s", AEGIS_VERSION);
-}
-
-/* Parse "MemTotal: XXXXX kB" from /proc/meminfo */
-static void
-get_mem_total(char *out, int outsz)
-{
-    char buf[512];
-    if (read_file_str("/proc/meminfo", buf, sizeof(buf)) <= 0) {
-        snprintf(out, outsz, "Unknown");
-        return;
+    FILE *f = fopen("/etc/lorica-version", "r");
+    char ver[24];
+    if (f && fgets(ver, sizeof(ver), f)) {
+        ver[strcspn(ver, "\r\n")] = 0;
+        snprintf(panel.version, sizeof(panel.version), "Version %s", ver);
+    } else {
+        strcpy(panel.version, "LoricaOS");
     }
-    char *p = strstr(buf, "MemTotal:");
-    if (!p) { snprintf(out, outsz, "Unknown"); return; }
-    p += 9;
-    while (*p == ' ') p++;
-    /* Extract number */
-    long kb = 0;
-    while (*p >= '0' && *p <= '9') {
-        kb = kb * 10 + (*p - '0');
-        p++;
-    }
-    if (kb > 1024)
-        snprintf(out, outsz, "%ld MB", kb / 1024);
-    else
-        snprintf(out, outsz, "%ld kB", kb);
-}
+    if (f) fclose(f);
 
-/* Count CPUs from /proc/meminfo (look for "CPUs:" line) or fallback */
-static void
-get_cpu_info(char *out, int outsz)
-{
-    /* /proc doesn't have cpuinfo yet — read from SMP init message */
-    char buf[512];
-    if (read_file_str("/proc/meminfo", buf, sizeof(buf)) > 0) {
-        char *p = strstr(buf, "CPUs:");
-        if (p) {
-            p += 5;
-            while (*p == ' ') p++;
-            int n = 0;
-            while (*p >= '0' && *p <= '9') {
-                n = n * 10 + (*p - '0');
-                p++;
-            }
-            if (n > 0) {
-                snprintf(out, outsz, "%d core%s", n, n > 1 ? "s" : "");
-                return;
-            }
-        }
-    }
-    /* No core count available — report the machine arch from uname
-     * (aarch64 / x86_64) instead of a hardcoded label. */
     struct utsname u;
-    if (uname(&u) == 0 && u.machine[0])
-        snprintf(out, outsz, "%s", u.machine);
-    else
-        snprintf(out, outsz, "unknown");
-}
-
-/* ---- Logo loading (reuse Bastion's format) ---- */
-
-static uint32_t *s_logo_px;
-static int s_logo_w, s_logo_h;
-
-static void
-load_logo(void)
-{
-    int fd = open("/usr/share/logo.raw", O_RDONLY);
-    if (fd < 0) return;
-    uint32_t hdr[2];
-    if (read(fd, hdr, 8) != 8) { close(fd); return; }
-    s_logo_w = (int)hdr[0];
-    s_logo_h = (int)hdr[1];
-    if (s_logo_w <= 0 || s_logo_h <= 0 || s_logo_w > 1200 || s_logo_h > 600) {
-        close(fd); s_logo_w = s_logo_h = 0; return;
-    }
-    size_t sz = (size_t)(s_logo_w * s_logo_h) * 4;
-    s_logo_px = malloc(sz);
-    if (!s_logo_px) { close(fd); s_logo_w = s_logo_h = 0; return; }
-    size_t got = 0;
-    while (got < sz) {
-        ssize_t n = read(fd, (char *)s_logo_px + got, sz - got);
-        if (n <= 0) break;
-        got += (size_t)n;
-    }
-    close(fd);
-    if (got < sz) { free(s_logo_px); s_logo_px = NULL; s_logo_w = s_logo_h = 0; }
-}
-
-/* Soften the logo: it's drawn at 1/4 size, and nearest-neighbour downscaling
- * left hard, aliased white/transparent edges. Pre-scale by 4 with a box filter
- * (alpha-weighted colour so there's no dark fringe) — this IS anti-aliasing, so
- * edges become a smooth alpha ramp — then a light center-weighted 3x3 alpha
- * blur to feather them a touch more. Runs once; replaces s_logo_px with the
- * 1/4-size softened bitmap. */
-static void
-soften_logo(void)
-{
-    if (!s_logo_px || s_logo_w < 4 || s_logo_h < 4) return;
-    const int F = 4;
-    int dw = s_logo_w / F, dh = s_logo_h / F;
-    uint32_t *ds = malloc((size_t)dw * dh * 4);
-    if (!ds) return;
-    for (int j = 0; j < dh; j++)
-        for (int i = 0; i < dw; i++) {
-            unsigned sr = 0, sg = 0, sb = 0, sa = 0;
-            for (int yy = 0; yy < F; yy++)
-                for (int xx = 0; xx < F; xx++) {
-                    uint32_t p = s_logo_px[(j * F + yy) * s_logo_w + (i * F + xx)];
-                    unsigned a = (p >> 24) & 0xFF;
-                    sr += ((p >> 16) & 0xFF) * a;
-                    sg += ((p >> 8) & 0xFF) * a;
-                    sb += (p & 0xFF) * a;
-                    sa += a;
-                }
-            unsigned A = sa / (unsigned)(F * F);
-            unsigned R = sa ? sr / sa : 0, G = sa ? sg / sa : 0, B = sa ? sb / sa : 0;
-            ds[j * dw + i] = (A << 24) | (R << 16) | (G << 8) | B;
+    snprintf(panel.cpu, sizeof(panel.cpu), "%.48s", uname(&u) == 0 ? u.machine : "Unknown");
+    strcpy(panel.memory, "Unknown");
+    f = fopen("/proc/meminfo", "r");
+    if (f) {
+        char line[128];
+        long kb;
+        int cpus;
+        while (fgets(line, sizeof(line), f)) {
+            if (sscanf(line, "MemTotal: %ld", &kb) == 1)
+                snprintf(panel.memory, sizeof(panel.memory), "%ld MB", kb / 1024);
+            if (sscanf(line, "CPUs: %d", &cpus) == 1 && cpus > 0)
+                snprintf(panel.cpu, sizeof(panel.cpu), "%d core%s", cpus, cpus == 1 ? "" : "s");
         }
-    uint32_t *sm = malloc((size_t)dw * dh * 4);
-    if (sm) {
-        for (int j = 0; j < dh; j++)
-            for (int i = 0; i < dw; i++) {
-                unsigned acc = 0, wsum = 0;
-                for (int yy = -1; yy <= 1; yy++)
-                    for (int xx = -1; xx <= 1; xx++) {
-                        int nx = i + xx, ny = j + yy;
-                        if (nx < 0 || nx >= dw || ny < 0 || ny >= dh) continue;
-                        unsigned w = (xx == 0 && yy == 0) ? 4u : 1u;
-                        acc += ((ds[ny * dw + nx] >> 24) & 0xFF) * w;
-                        wsum += w;
-                    }
-                unsigned A = wsum ? acc / wsum : 0;
-                uint32_t c = ds[j * dw + i];
-                sm[j * dw + i] = (A << 24) | (c & 0x00FFFFFF);
-            }
-        free(ds);
-        ds = sm;
+        fclose(f);
     }
-    free(s_logo_px);
-    s_logo_px = ds;
-    s_logo_w = dw;
-    s_logo_h = dh;
+    snprintf(panel.display, sizeof(panel.display), "%d x %d", panel.comp->fb.w, panel.comp->fb.h);
 }
 
-static int s_screen_w, s_screen_h;  /* actual display resolution */
-
-/* ---- About panel palette + small inline UI icons (~16px, monochrome) ---- */
-#define ABOUT_BG   0x00151824   /* opaque dark card body */
-
-static void
-about_center(surface_t *s, int cx, int cw, int y, int sz,
-             const char *str, uint32_t col)
+static int rows(void)
 {
-    if (!g_font_ui) { draw_text_t(s, cx + 20, y, str, col); return; }
-    int tw = font_text_width(g_font_ui, sz, str);
-    font_draw_text(s, g_font_ui, sz, cx + (cw - tw) / 2, y, str, col);
+    return panel.welcome ? (panel.live ? 5 : 4) : 1;
 }
 
-static void icon_cpu(surface_t *s, int x, int y, uint32_t c)
+static int action(int row)
 {
-    draw_rounded_outline(s, x + 3, y + 3, 10, 10, 2, 1, c);
-    draw_fill_rect(s, x + 6, y + 6, 4, 4, c);
-    for (int i = 0; i < 3; i++) {
-        int p = y + 4 + i * 3, q = x + 4 + i * 3;
-        draw_fill_rect(s, x, p, 3, 1, c);  draw_fill_rect(s, x + 13, p, 3, 1, c);
-        draw_fill_rect(s, q, y, 1, 3, c);  draw_fill_rect(s, q, y + 13, 1, 3, c);
+    if (!panel.welcome || (!panel.live && row == INSTALL)) return DETAILS;
+    return row;
+}
+
+static int row_y(int row)
+{
+    return panel.welcome ? HEADER + row * ROW : HEIGHT - ROW - 12;
+}
+
+static glyph_rect_t row_rect(int row)
+{
+    return (glyph_rect_t){12,row_y(row),WIDTH-24,ROW-2};
+}
+
+static void draw_action(glyph_ui_t *ui, int row)
+{
+    int y = row_y(row), a = action(row);
+    int active = panel.selected == row;
+    glyph_colors_t p = ui->colors;
+    glyph_rect_t r = row_rect(row);
+    if (active) {
+        glyph_ui_box(ui,r,12,p.tint);
+        glyph_ui_outline(ui,r,12,panel.pressed == row ? 3 : 2,p.accent);
     }
-}
-static void icon_mem(surface_t *s, int x, int y, uint32_t c)
-{
-    draw_rounded_outline(s, x + 1, y + 3, 14, 8, 1, 1, c);
-    for (int i = 0; i < 4; i++) draw_fill_rect(s, x + 3 + i * 3, y + 5, 2, 4, c);
-    draw_fill_rect(s, x + 3, y + 11, 2, 2, c);
-    draw_fill_rect(s, x + 11, y + 11, 2, 2, c);
-}
-static void icon_disp(surface_t *s, int x, int y, uint32_t c)
-{
-    draw_rounded_outline(s, x + 1, y + 2, 14, 9, 2, 1, c);
-    draw_fill_rect(s, x + 6, y + 11, 4, 2, c);
-    draw_fill_rect(s, x + 4, y + 14, 8, 1, c);
-}
-static void icon_person(surface_t *s, int x, int y, uint32_t c)
-{
-    draw_circle_filled(s, x + 8, y + 5, 3, c);
-    for (int i = -6; i <= 6; i++) {
-        int h = 6 - (i * i) / 9;
-        if (h > 0) draw_fill_rect(s, x + 8 + i, y + 14 - h, 1, h, c);
+    if (!panel.welcome || a == WINDOWS) {
+        glyph_ui_symbol(ui,(glyph_rect_t){PAD+4,y+7,29,29},
+                        panel.welcome ? GLYPH_WINDOW : GLYPH_BACK,p.accent);
+    } else {
+        glyph_icon_draw(ui->surface,actions[a].icon,actions[a].label,
+                        glyph_px(ui,PAD+2),glyph_px(ui,y+4),glyph_px(ui,34));
     }
+    glyph_ui_heading(ui,(glyph_rect_t){PAD+50,y,WIDTH-2*PAD-174,ROW-2},18,GLYPH_LEFT,
+                     panel.welcome ? actions[a].label : "Back to Welcome",p.ink);
+    const char *hint = a == SEARCH ? "Alt + Space" : a == WINDOWS ? "Alt + `" :
+                       a == INSTALL ? "Ctrl Alt I" : NULL;
+    if (hint) {
+        int w = glyph_ui_width(ui,15,hint)+20;
+        glyph_rect_t cap = {WIDTH-PAD-w-5,y+8,w,26};
+        glyph_ui_box(ui,cap,7,p.recessed);
+        glyph_ui_text(ui,cap,15,GLYPH_CENTER,hint,p.muted);
+    } else if (panel.welcome)
+        glyph_ui_symbol(ui,(glyph_rect_t){WIDTH-PAD-28,y+13,20,20},GLYPH_NEXT,p.muted);
 }
-static void icon_warn(surface_t *s, int x, int y, uint32_t c, uint32_t hole)
+
+static void render(glyph_window_t *w)
 {
-    for (int r = 0; r < 14; r++) {
-        int half = (r + 1) * 7 / 14;
-        draw_fill_rect(s, x + 8 - half, y + r, half * 2, 1, c);
-    }
-    draw_fill_rect(s, x + 7, y + 4, 2, 5, hole);
-    draw_fill_rect(s, x + 7, y + 11, 2, 2, hole);
-}
+    surface_t body = w->surface;
+    body.buf += (GLYPH_TITLEBAR_HEIGHT + GLYPH_BORDER_WIDTH) * body.pitch + GLYPH_BORDER_WIDTH;
+    body.w = w->client_w;
+    body.h = w->client_h;
+    glyph_ui_t ui = {0};
+    glyph_ui_begin_glass(&ui,&body,WIDTH);
+    glyph_colors_t p = ui.colors;
+    draw_fill_rect(&body,0,0,body.w,body.h,p.canvas);
+    draw_gradient_v(&body,0,0,body.w,glyph_px(&ui,HEADER),p.tint,p.canvas);
+    glyph_ui_heading(&ui,(glyph_rect_t){PAD+4,13,WIDTH-130,43},34,GLYPH_LEFT,
+                     panel.welcome ? "Welcome to LoricaOS" : "About LoricaOS",p.ink);
+    char sub[80];
+    snprintf(sub,sizeof(sub),"%s%s",panel.version,panel.live ? "   ·   Live session" : "");
+    glyph_ui_text(&ui,(glyph_rect_t){PAD+5,55,WIDTH-130,22},16,GLYPH_LEFT,sub,p.muted);
+    glyph_icon_draw(&body,"LoricaOS","LoricaOS",glyph_px(&ui,WIDTH-88),glyph_px(&ui,14),glyph_px(&ui,64));
 
-/* ---- Custom render for About window ---- */
-
-static void
-about_render(glyph_window_t *win)
-{
-    surface_t *s = &win->surface;
-    int cx = GLYPH_BORDER_WIDTH;
-    int cy = GLYPH_BORDER_WIDTH + GLYPH_TITLEBAR_HEIGHT;
-    int cw = win->client_w;
-
-    /* Opaque dark card — a solid panel, not frosted glass, so the wallpaper
-     * (and its centered wordmark) no longer bleeds through the body. */
-    draw_fill_rect(s, cx, cy, cw, win->client_h, ABOUT_BG);
-
-    int y = cy + 18;
-
-    /* LoricaOS logo (scaled to 25% — ~218x56) */
-    if (s_logo_px && s_logo_w > 0) {
-        int dw = s_logo_w, dh = s_logo_h;   /* already 1/4-scaled + softened */
-        int lx = cx + (cw - dw) / 2;
-        draw_blit_alpha_scaled(s, lx, y, dw, dh, s_logo_px, s_logo_w, s_logo_h);
-        y += dh + 12;
-    }
-
-    /* Version + tagline (centered). */
-    {
-        char osver[32];
-        char verline[48];
-        get_os_version(osver, sizeof(osver));
-        snprintf(verline, sizeof(verline), "Version %s", osver);
-        about_center(s, cx, cw, y, 16, verline, 0x00C6CAD8);
-    }
-    y += 22;
-    about_center(s, cx, cw, y, 13,
-                 "Capability-secure, POSIX-compatible OS", 0x008089A0);
-    y += 26;
-
-    /* v1 warning — the whole thing inside ONE amber callout: a warning glyph +
-     * the two amber lines, then the dim explanation just below (no dangling
-     * line outside the box). */
-    {
-        const char *a1 = "v1 software -- first public release";
-        const char *a2 = "not production-hardened";
-        const char *d1 = "The C kernel likely contains real,";
-        const char *d2 = "exploitable vulnerabilities.";
-        int bx = cx + 26, bw = cw - 52, bh = 90;
-        draw_blend_rounded_rect(s, bx, y, bw, bh, R_MD, 0x00FFAA55, 22);
-        draw_rounded_outline(s, bx, y, bw, bh, R_MD, 1, 0x00966C30);
-        if (g_font_ui) {
-            /* Everything centered for a tidy shape; the warning glyph sits just
-             * left of the centered heading, the amber sub-line and the dim
-             * kernel caveat are centered under it. */
-            int a1w = font_text_width(g_font_ui, 13, a1);
-            int a1x = bx + (bw - a1w) / 2;
-            icon_warn(s, a1x - 26, y + 15, 0x00FFB454, ABOUT_BG);
-            font_draw_text(s, g_font_ui, 13, a1x, y + 16, a1, 0x00FFC676);
-            about_center(s, bx, bw, y + 33, 13, a2, 0x00FFC676);
-            about_center(s, bx, bw, y + 55, 13, d1, 0x00B29A86);
-            about_center(s, bx, bw, y + 71, 13, d2, 0x00B29A86);
+    if (panel.welcome) {
+        int y = HEIGHT-86;
+        if (!panel.live)
+            glyph_ui_text(&ui,(glyph_rect_t){PAD+4,y-68,WIDTH-2*PAD,32},15,GLYPH_LEFT,
+                          "Drag a title to either side to tile. Alt + 0 restores it.",p.muted);
+        glyph_ui_text(&ui,(glyph_rect_t){PAD+4,y-32,WIDTH-2*PAD,28},15,GLYPH_LEFT,
+                      "Alt G  Move     Alt R  Resize     Alt N / P  Cycle windows",p.muted);
+        glyph_ui_box(&ui,(glyph_rect_t){14,y,WIDTH-28,74},13,p.raised);
+        glyph_ui_symbol(&ui,(glyph_rect_t){25,y+12,24,24},GLYPH_WARNING,THEME_WARN);
+        glyph_ui_heading(&ui,(glyph_rect_t){60,y+6,WIDTH-82,23},16,GLYPH_LEFT,"Early release",p.ink);
+        glyph_ui_text(&ui,(glyph_rect_t){60,y+28,WIDTH-82,19},15,GLYPH_LEFT,
+                      "The kernel may contain exploitable flaws.",p.muted);
+        glyph_ui_text(&ui,(glyph_rect_t){60,y+47,WIDTH-82,19},15,GLYPH_LEFT,
+                      "Keep sensitive data off this system.",p.muted);
+    } else {
+        const char *labels[] = { "Processor", "Memory", "Display" };
+        const char *values[] = { panel.cpu, panel.memory, panel.display };
+        glyph_ui_box(&ui,(glyph_rect_t){14,HEADER,WIDTH-28,144},14,p.raised);
+        for (int i = 0; i < 3; ++i) {
+            int y = HEADER + i*48;
+            if (i) glyph_ui_box(&ui,(glyph_rect_t){30,y,WIDTH-60,1},0,p.line);
+            glyph_ui_text(&ui,(glyph_rect_t){30,y,125,48},17,GLYPH_LEFT,labels[i],p.muted);
+            glyph_ui_heading(&ui,(glyph_rect_t){160,y,WIDTH-190,48},18,GLYPH_RIGHT,values[i],p.ink);
         }
-        y += bh + 20;
+        glyph_ui_heading(&ui,(glyph_rect_t){26,258,WIDTH-52,28},19,GLYPH_LEFT,"The LoricaOS project",p.ink);
+        glyph_ui_text(&ui,(glyph_rect_t){26,289,WIDTH-52,24},16,GLYPH_LEFT,"github.com/LoricaOS",p.muted);
+        glyph_ui_text(&ui,(glyph_rect_t){26,315,WIDTH-52,24},15,GLYPH_LEFT,
+                      "Made with models from OpenAI and Anthropic",p.muted);
     }
+    for (int i = 0; i < rows(); ++i) draw_action(&ui, i);
+}
 
-    /* Separator */
-    draw_blend_rect(s, cx + 26, y, cw - 52, 1, 0x00FFFFFF, 20);
-    y += 18;
+static void close_panel(glyph_window_t *w)
+{
+    panel.window = NULL;
+    comp_remove_window(panel.comp, w);
+}
 
-    /* System info — icon + aligned label/value columns. */
-    {
-        char mem_str[64], cpu_str[64], disp[32];
-        get_mem_total(mem_str, sizeof(mem_str));
-        get_cpu_info(cpu_str, sizeof(cpu_str));
-        snprintf(disp, sizeof(disp), "%dx%d", s_screen_w, s_screen_h);
-        int ix = cx + 28, lx = ix + 28, vx = ix + 118;
-        uint32_t ic = 0x008792A6, lc = 0x00A7AEC0;
-        if (g_font_ui) {
-            icon_cpu(s, ix, y, ic);
-            font_draw_text(s, g_font_ui, 14, lx, y + 1, "CPU", lc);
-            font_draw_text(s, g_font_ui, 14, vx, y + 1, cpu_str, C_TEXT);
-            y += 26;
-            icon_mem(s, ix, y, ic);
-            font_draw_text(s, g_font_ui, 14, lx, y + 1, "Memory", lc);
-            font_draw_text(s, g_font_ui, 14, vx, y + 1, mem_str, C_TEXT);
-            y += 26;
-            icon_disp(s, ix, y, ic);
-            font_draw_text(s, g_font_ui, 14, lx, y + 1, "Display", lc);
-            font_draw_text(s, g_font_ui, 14, vx, y + 1, disp, C_TEXT);
-            y += 30;
-        }
-    }
-
-    /* Separator */
-    draw_blend_rect(s, cx + 26, y, cw - 52, 1, 0x00FFFFFF, 20);
-    y += 18;
-
-    /* Credits — maintained by the LoricaOS project (an org now). */
-    if (g_font_ui) {
-        icon_person(s, cx + 28, y, 0x008792A6);
-        font_draw_text(s, g_font_ui, 14, cx + 56, y + 1,
-                       "The LoricaOS project", 0x00B8BECE);
-        font_draw_text(s, g_font_ui, 13, cx + 56, y + 19,
-                       "github.com/LoricaOS", 0x008089A0);
-        y += 40;
-    }
-
-    /* Model attribution — pinned to the bottom without vendor artwork. */
-    {
-        const char *credit = "Made with models from OpenAI and Anthropic";
-        int by = cy + win->client_h - 31;
-        if (g_font_ui) {
-            int tw = font_text_width(g_font_ui, 13, credit);
-            int px = cx + (cw - tw - 32) / 2;
-            draw_blend_rounded_rect(s, px, by - 7, tw + 32, 30, 15,
-                                    0x00FFFFFF, 22);
-            draw_rounded_outline(s, px, by - 7, tw + 32, 30, 15, 1,
-                                 0x002E3242);
-            font_draw_text(s, g_font_ui, 13, cx + (cw - tw) / 2, by,
-                           credit, 0x00808898);
-        }
+static void activate(int row)
+{
+    if (row < 0 || row >= rows()) return;
+    int a = action(row);
+    if (a == DETAILS) {
+        panel.welcome = !panel.welcome;
+        panel.selected = 0;
+        panel.pressed = -1;
+        glyph_window_mark_all_dirty(panel.window);
+    } else {
+        close_panel(panel.window);
+        if (a == SEARCH) switcher_open(panel.comp);
+        else if (a == WINDOWS) switcher_windows(panel.comp);
+        else comp_invoke(panel.comp, actions[a].icon);
     }
 }
 
-/* ---- Public API ---- */
-
-glyph_window_t *
-about_create(int screen_w, int screen_h)
+static int row_at(int x, int y)
 {
-    s_screen_w = screen_w;
-    s_screen_h = screen_h;
-
-    /* Load logos on first call */
-    if (!s_logo_px) {
-        load_logo();
-        soften_logo();
+    x -= GLYPH_BORDER_WIDTH;
+    y -= GLYPH_TITLEBAR_HEIGHT + GLYPH_BORDER_WIDTH;
+    surface_t body = {.w=panel.window->client_w};
+    glyph_ui_t ui = {.width=WIDTH,.surface=&body};
+    for (int i = 0; i < rows(); ++i) {
+        glyph_rect_t r = glyph_pixels(&ui,row_rect(i));
+        if (x >= r.x && x < r.x+r.w && y >= r.y && y < r.y+r.h) return i;
     }
-    glyph_window_t *win = glyph_window_create("About LoricaOS", 400, 500);
-    if (!win) return NULL;
+    return -1;
+}
 
-    win->on_render = about_render;
-    win->x = (screen_w - win->surf_w) / 2;
-    win->y = 80;
+static void move(glyph_window_t *w, int x, int y)
+{
+    int row = row_at(x, y);
+    if (row < 0 || panel.selected == row) return;
+    panel.selected = row;
+    glyph_window_mark_all_dirty(w);
+}
 
-    glyph_window_mark_all_dirty(win);
-    return win;
+static void down(glyph_window_t *w, int x, int y)
+{
+    panel.pressed = row_at(x, y);
+    if (panel.pressed >= 0) panel.selected = panel.pressed;
+    glyph_window_mark_all_dirty(w);
+}
+
+static void up(glyph_window_t *w, int x, int y)
+{
+    int row = panel.pressed;
+    panel.pressed = -1;
+    glyph_window_mark_all_dirty(w);
+    if (row == row_at(x, y)) activate(row);
+}
+
+static void key(glyph_window_t *w, char ch)
+{
+    switch ((unsigned char)ch) {
+    case 27: close_panel(w); return;
+    case '\n': case '\r': case ' ': activate(panel.selected); return;
+    case 0xf1: panel.selected = panel.selected <= 0 ? rows() - 1 : panel.selected - 1; break;
+    case 0xf2: case '\t': panel.selected = (panel.selected + 1) % rows(); break;
+    default: return;
+    }
+    glyph_window_mark_all_dirty(w);
+}
+
+void about_show(compositor_t *c, int welcome)
+{
+    panel.comp = c;
+    panel.welcome = welcome;
+    panel.selected = 0;
+    panel.pressed = -1;
+    glyph_app_t installer;
+    panel.live = glyph_apps_find("gui-installer", &installer);
+    system_info();
+    if (panel.window) {
+        comp_activate_window(c, panel.window->gid);
+        glyph_window_mark_all_dirty(panel.window);
+        return;
+    }
+    int width = WIDTH, height = HEIGHT;
+    comp_adapt_size(c,&width,&height);
+    glyph_window_t *w = glyph_window_create("LoricaOS", width, height);
+    if (!w) return;
+    w->on_render = render;
+    w->on_close = close_panel;
+    w->on_mouse_down = down;
+    w->on_mouse_move = move;
+    w->on_mouse_up = up;
+    w->on_key = key;
+    w->glass_pixels = 1;
+    comp_place_window(c, w);
+    if (welcome && c->fb.w >= 900) w->x = c->fb.w / 9;
+    if (!comp_add_window(c, w)) { glyph_window_destroy(w); return; }
+    panel.window = w;
 }

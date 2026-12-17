@@ -112,8 +112,8 @@ screenshot_take(compositor_t *c)
         s_thumb_w = tw; s_thumb_h = th;
     }
 
-    s_flash = SHOT_FLASH_FRAMES;
-    s_thumb_frames = SHOT_THUMB_FRAMES;
+    s_flash = glyph_theme_animations() ? SHOT_FLASH_FRAMES : 0;
+    s_thumb_frames = s_thumb ? SHOT_THUMB_FRAMES : 0;
     c->full_redraw = 1;
 }
 

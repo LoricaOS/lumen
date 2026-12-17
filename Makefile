@@ -6,7 +6,7 @@
 # assets (so every component that depends on lumen gets fonts transitively).
 #
 #   make                fetch toolkit + build lumen.elf + pack lumen.hpkg
-#   HERALD_KEY=<key>    signing key for the package (required for `make`/pack)
+#   HERALD_KEY=<key>    optional signing key for the package
 #   MUSL_CC=<musl-gcc>  musl cross-compiler (defaults to PATH musl-gcc)
 MUSL_CC ?= musl-gcc
 VERSION       := $(shell cat VERSION)
@@ -14,27 +14,57 @@ GLYPH_VERSION := $(shell cat GLYPH_VERSION)
 
 CFLAGS = -O2 -fno-pie -no-pie -Wl,--build-id=none -Wall \
          -DAEGIS_VERSION=\"$(VERSION)\" -Itoolkit/include
-SRCS = $(addprefix src/, main.c compositor.c terminal.c about.c error_viewer.c \
-       screenshot.c lumen_server.c)
+SRCS = $(addprefix src/, main.c compositor.c scene.c terminal.c about.c \
+       error_viewer.c screenshot.c switcher.c lumen_server.c menu.c)
 
 all: lumen.hpkg
 
-# Pinned toolkit artifact (the kernel-style fetched dependency).
-toolkit/include/glyph.h:
-	sh tools/fetch-glyph.sh $(GLYPH_VERSION) toolkit
+# A header's presence says nothing about the installed wire layout. Check
+# VERSION even when switching back to an older release with older mtimes.
+SDK = toolkit/include/glyph.h toolkit/include/lumen_proto.h toolkit/include/layout.h \
+      $(addprefix toolkit/lib/,libglyph.a libcitadel.a libaudio.a libauth.a)
+.PHONY: check-toolkit
+toolkit/.ready: check-toolkit
+	@set -eu; \
+	if [ "$$(cat toolkit/VERSION 2>/dev/null)" != "$(GLYPH_VERSION)" ] || \
+	   [ -n "$(filter-out $(wildcard $(SDK)),$(SDK))" ]; then \
+	    sh tools/fetch-glyph.sh "$(GLYPH_VERSION)" toolkit; \
+	    test "$$(cat toolkit/VERSION)" = "$(GLYPH_VERSION)" || { echo "Wrong Glyph archive version" >&2; exit 1; }; \
+	    touch $@; \
+	elif [ ! -f $@ ]; then touch $@; fi
 
-# The linked archives are produced by the same fetch (order-only on glyph.h so a
-# clean checkout triggers it). Listing them as prereqs of lumen.elf means a
-# refreshed toolkit lib (e.g. a locally rebuilt libglyph.a) forces a relink —
-# without this, `make` sees lumen.elf newer than its .c/.h deps and never relinks
-# against the new archive (the stale-link trap).
-toolkit/lib/libglyph.a toolkit/lib/libcitadel.a: | toolkit/include/glyph.h
+$(SDK): | toolkit/.ready
 
-lumen.elf: $(SRCS) toolkit/include/glyph.h toolkit/lib/libglyph.a toolkit/lib/libcitadel.a
+lumen.elf: $(SRCS) $(wildcard src/*.h) VERSION toolkit/.ready $(wildcard toolkit/include/*.h toolkit/lib/*.a)
 	$(MUSL_CC) $(CFLAGS) -o $@ $(SRCS) -Ltoolkit/lib -lcitadel -lglyph
 
-lumen.hpkg: lumen.elf
+lumen.hpkg: lumen.elf tools/pack.sh tools/pack-wallpaper.py pkg/caps.d/lumen assets/LoricaOS.png assets/wallpaper.raw assets/logo.raw \
+            assets/afterglow.png assets/dawn.png assets/LoricaSans-Regular.ttf assets/LoricaMono-Regular.ttf
 	sh tools/pack.sh
+
+# Host tests use Glyph's portable C sources, not its target-architecture ELF.
+GLYPH_SRC ?= ../glyph
+HOSTCC ?= cc
+TEST_CFLAGS ?= -O2 -Wall -Wextra
+.PHONY: test
+test:
+	@test -f "$(GLYPH_SRC)/lib/glyph/window.c" || { echo "Set GLYPH_SRC to a glyph v$(GLYPH_VERSION) checkout"; exit 1; }
+	@set -e; t=$$(mktemp -d); trap 'rm -rf "$$t"' EXIT; \
+	g="$(GLYPH_SRC)/lib/glyph"; \
+	python3 tools/pack-wallpaper.py assets/wallpaper.raw "$$t/wallpaper.png"; \
+	$(HOSTCC) $(TEST_CFLAGS) -I"$$g" tests/wallpaper.c "$$g"/image_load.c -lm -o "$$t/wallpaper"; \
+	"$$t/wallpaper" assets/wallpaper.raw "$$t/wallpaper.png" assets/afterglow.png assets/dawn.png; \
+	$(HOSTCC) $(TEST_CFLAGS) -Isrc -I"$$g" -I"$(GLYPH_SRC)/lib/citadel" \
+	    tests/desktop.c src/compositor.c src/scene.c src/switcher.c src/about.c \
+	    src/error_viewer.c "$$g"/launch.c \
+	    "$$g"/window.c "$$g"/draw.c "$$g"/theme.c "$$g"/font.c \
+	    "$$g"/controls.c "$$g"/layout.c -lm -o "$$t/desktop"; \
+	"$$t/desktop" "$(BENCH_FONT)"; \
+	$(HOSTCC) $(TEST_CFLAGS) -Isrc -I"$$g" \
+	    tests/menu.c src/menu.c "$$g"/lumen_client.c -o "$$t/menu"; \
+	"$$t/menu"; \
+	$(HOSTCC) $(TEST_CFLAGS) -Isrc -I"$$g" tests/client_damage.c -o "$$t/damage"; \
+	"$$t/damage"
 
 clean:
 	rm -f lumen.elf lumen.hpkg lumen.hpkg.sig
