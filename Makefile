@@ -66,6 +66,15 @@ test:
 	$(HOSTCC) $(TEST_CFLAGS) -Isrc -I"$$g" tests/client_damage.c -o "$$t/damage"; \
 	"$$t/damage"
 
+.PHONY: test-key-write
+test: test-key-write
+test-key-write:
+	@set -e; t=$$(mktemp -d); trap 'rm -rf "$$t"' EXIT; \
+	$(HOSTCC) $(TEST_CFLAGS) -Isrc -I"$(GLYPH_SRC)/lib/glyph" -I"$(GLYPH_SRC)/lib/citadel" \
+	    -ffunction-sections -fdata-sections -Wl,--gc-sections -Wl,--wrap=write \
+	    tests/key_write.c -o "$$t/key_write"; \
+	"$$t/key_write"
+
 clean:
 	rm -f lumen.elf lumen.hpkg lumen.hpkg.sig
 	rm -rf toolkit

@@ -103,12 +103,55 @@ static proxy_window_t *proxy_for_window(glyph_window_t *win)
 static void proxy_on_key(glyph_window_t *win, char key)
 {
     proxy_window_t *pw = win->priv;
-    lumen_msg_hdr_t hdr = { LUMEN_EV_KEY, sizeof(lumen_key_event_t) };
-    lumen_key_event_t ev;
+    int fd = pw->client->fd;
+    if (fd < 0) return;
+    struct {
+        lumen_msg_hdr_t hdr;
+        lumen_key_event_t ev;
+    } frame = {
+        { LUMEN_EV_KEY, sizeof(frame.ev) },
+        { .window_id = pw->id, .keycode = (uint8_t)key, .pressed = 1 }
+    };
+
+    /* Accepted sockets are nonblocking. Share a small retry budget across
+     * the whole frame, even if poll repeatedly reports a writable socket. */
+    size_t sent = 0;
+    int retries = 4;
+    while (sent < sizeof(frame)) {
+        ssize_t n = write(fd, (const uint8_t *)&frame + sent, sizeof(frame) - sent);
+        if (n > 0) {
+            sent += (size_t)n;
+            continue;
+        }
+        if (n == 0 || retries == 0) break;
+        --retries;
+        if (errno == EINTR) continue;
+        if (errno != EAGAIN && errno != EWOULDBLOCK) break;
+        struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+        if (poll(&pfd, 1, 1) < 0 && errno != EINTR) break;
+    }
+    /* Only an entirely unsent key can be dropped without losing framing. */
+    if (sent && sent < sizeof(frame)) {
+        close(fd);
+        pw->client->fd = -1;
+    }
+}
+
+/* Keep focus here. The desktop workbench patch matches the final write
+ * immediately before send_mouse_event_scroll to add pointer modifiers. */
+void lumen_proxy_notify_focus(glyph_window_t *win, int focused)
+{
+    proxy_window_t *pw = proxy_for_window(win);
+    if (!pw) return;
+    if (!focused && pw->anchor == LUMEN_PANEL_TOP) {
+        pw->navigating = 0;
+        pw->client->menu_target = 0;
+    }
+    lumen_msg_hdr_t hdr = { LUMEN_EV_FOCUS, sizeof(lumen_focus_event_t) };
+    lumen_focus_event_t ev;
     memset(&ev, 0, sizeof(ev));
     ev.window_id = pw->id;
-    ev.keycode   = (uint32_t)(uint8_t)key;
-    ev.pressed   = 1;
+    ev.focused   = (uint8_t)focused;
     write(pw->client->fd, &hdr, sizeof(hdr));
     write(pw->client->fd, &ev,  sizeof(ev));
 }
@@ -229,25 +272,6 @@ void lumen_proxy_send_drop(glyph_window_t *win, int x, int y, uint8_t op,
     dnd_client_xy(pw, x, y, &ev.x, &ev.y);
     ev.op = op;
     snprintf(ev.path, sizeof(ev.path), "%s", path ? path : "");
-    write(pw->client->fd, &hdr, sizeof(hdr));
-    write(pw->client->fd, &ev,  sizeof(ev));
-}
-
-/* ── Focus notification (public — called from compositor) ────────────── */
-
-void lumen_proxy_notify_focus(glyph_window_t *win, int focused)
-{
-    proxy_window_t *pw = proxy_for_window(win);
-    if (!pw) return;
-    if (!focused && pw->anchor == LUMEN_PANEL_TOP) {
-        pw->navigating = 0;
-        pw->client->menu_target = 0;
-    }
-    lumen_msg_hdr_t hdr = { LUMEN_EV_FOCUS, sizeof(lumen_focus_event_t) };
-    lumen_focus_event_t ev;
-    memset(&ev, 0, sizeof(ev));
-    ev.window_id = pw->id;
-    ev.focused   = (uint8_t)focused;
     write(pw->client->fd, &hdr, sizeof(hdr));
     write(pw->client->fd, &ev,  sizeof(ev));
 }
