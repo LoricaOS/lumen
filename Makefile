@@ -75,6 +75,14 @@ test-key-write:
 	    tests/key_write.c -o "$$t/key_write"; \
 	"$$t/key_write"
 
+.PHONY: test-frame-rx
+test: test-frame-rx
+test-frame-rx:
+	@set -e; t=$$(mktemp -d); trap 'rm -rf "$$t"' EXIT; \
+	$(HOSTCC) $(TEST_CFLAGS) -Werror -fsanitize=address,undefined \
+	    -I"$(GLYPH_SRC)/lib/glyph" -Isrc test/frame_rx_test.c -o "$$t/frame_rx"; \
+	ASAN_OPTIONS=detect_leaks=0 "$$t/frame_rx"
+
 clean:
 	rm -f lumen.elf lumen.hpkg lumen.hpkg.sig
 	rm -rf toolkit
