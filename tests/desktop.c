@@ -434,13 +434,17 @@ static void test_snapshot_bands(void)
 
     int gap = (w->y+151)*PITCH+w->x+101;
     uint32_t saved = fb[gap];
+    uint32_t clean = back[gap];
     fb[gap] = 0xdeadbeef;
+    back[gap] = 0x1122aabb;
     shared[20*CW+21] = 0x234567;
     shared[182*CW+191] = 0xabcdef;
     glyph_window_mark_dirty_rect(w,comp_snapshot(&c,w,shared));
     assert(c.band_gid == w->gid && c.bands[0].w == 1 && c.bands[1].w == 1);
     shared[20*CW+21] = 0x111111;
     assert(comp_composite(&c) && !c.band_gid && fb[gap] == 0xdeadbeef);
+    assert(back[gap] == 0x1122aabb);
+    back[gap] = clean;
     fb[gap] = saved;
     assert(fb[(w->y+GLYPH_TITLEBAR_HEIGHT+GLYPH_BORDER_WIDTH+20)*PITCH+
               w->x+GLYPH_BORDER_WIDTH+21] == 0x234567);
@@ -455,6 +459,15 @@ static void test_snapshot_bands(void)
     glyph_window_mark_dirty_rect(w,comp_snapshot(&c,w,shared));
     assert(!c.band_gid);
     check_scene();
+
+    /* Count untouched rows strictly between two changed scanlines. */
+    for (int rows = 63; rows <= 64; ++rows) {
+        shared[20*CW+21] ^= 0x121212;
+        shared[(21+rows)*CW+191] ^= 0x454545;
+        glyph_window_mark_dirty_rect(w,comp_snapshot(&c,w,shared));
+        assert(c.band_gid == (rows == 64 ? w->gid : 0));
+        check_scene();
+    }
 
     glyph_window_t *overlay = window("Glass",55,82);
     overlay->on_render = NULL;
