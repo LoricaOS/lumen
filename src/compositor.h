@@ -86,6 +86,11 @@ typedef struct {
     glyph_rect_t dirty_rects[MAX_DIRTY_RECTS];
     int ndirty;
     int dirty_from;  /* lowest stack slot touched by pending geometry changes */
+
+    /* Optional single-snapshot hint. Glyph still tracks the full union. */
+    unsigned band_gid;
+    glyph_rect_t bands[2];
+
     int full_redraw; /* stacking/geometry/background changed; invalidate glass */
     int repaint;     /* repaint overlays/animations, keep unchanged backdrops */
 
@@ -137,6 +142,8 @@ void comp_damage_window(compositor_t *c, glyph_window_t *win);
 glyph_rect_t comp_window_bounds(glyph_window_t *win);
 void comp_fit_wallpaper(compositor_t *c);
 void comp_draw_preview(surface_t *dst, glyph_window_t *w, glyph_rect_t r, uint32_t backdrop);
+#define LUMEN_DAMAGE_BANDS 1
+glyph_rect_t comp_snapshot(compositor_t *c, glyph_window_t *w, const uint32_t *shared);
 int comp_composite(compositor_t *c);
 void comp_handle_mouse(compositor_t *c, uint8_t buttons, int dx, int dy, int scroll);
 

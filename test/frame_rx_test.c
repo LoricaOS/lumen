@@ -28,12 +28,17 @@ int main(void) {
     assert(rx.hdr.op==h.op && memcmp(rx.body,&d,sizeof(d))==0);
     rx.header_used=rx.body_used=0;
     /* Multiple queued frames stay separate and are consumed one per call. */
-    for(int i=0;i<2;i++) {write(sv[1],&h,sizeof(h));write(sv[1],&d,sizeof(d));}
+    for(int i=0;i<2;i++) {
+        assert(write(sv[1],&h,sizeof(h))==sizeof(h));
+        assert(write(sv[1],&d,sizeof(d))==sizeof(d));
+    }
     for(int i=0;i<2;i++) {assert(lumen_frame_receive(sv[0],&rx)==1);rx.header_used=rx.body_used=0;}
-    h.len=LUMEN_FRAME_BODY_MAX+1;write(sv[1],&h,sizeof(h));
+    h.len=LUMEN_FRAME_BODY_MAX+1;
+    assert(write(sv[1],&h,sizeof(h))==sizeof(h));
     assert(lumen_frame_receive(sv[0],&rx)==-1);
     close(sv[0]);close(sv[1]);pair(sv);memset(&rx,0,sizeof(rx));
-    write(sv[1],&h,1);close(sv[1]);assert(lumen_frame_receive(sv[0],&rx)==-1);
+    assert(write(sv[1],&h,1)==1);
+    close(sv[1]);assert(lumen_frame_receive(sv[0],&rx)==-1);
     close(sv[0]);close(other[0]);close(other[1]);
     puts("frame receive tests passed");
 }

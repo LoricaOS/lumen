@@ -14,7 +14,6 @@
 
 #include <glyph.h>
 #include "compositor.h"
-#include "client_damage.h"
 #include "lumen_server.h"
 #include "error_viewer.h"
 #include "frame_rx.h"
@@ -568,7 +567,7 @@ static int handle_damage(compositor_t *comp, lumen_client_t *cli,
         /* Panels and the launcher are direct-mapped, with no local copy. */
         glyph_window_mark_all_dirty(pw->win);
     } else {
-        glyph_rect_t r = client_snapshot(pw->win,pw->shared);
+        glyph_rect_t r = comp_snapshot(comp,pw->win,pw->shared);
         if (glyph_rect_empty(r)) return pw->win->has_dirty;
         glyph_window_mark_dirty_rect(pw->win,r);
     }
