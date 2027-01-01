@@ -418,6 +418,60 @@ static void test_content_damage(void)
     check_scene();
 }
 
+/* Compare the framed-client shortcut with a fresh scene. Neither
+ * rereading the shared buffer nor painting the gap is allowed. */
+static void test_snapshot_bands(void)
+{
+    enum { CW = 401, CH = 313 };
+    uint32_t *shared = calloc(CW*CH,sizeof(*shared));
+    glyph_window_t *w = window("Editor",42,65);
+    assert(shared && glyph_window_resize(w,CW,CH));
+    w->on_render = NULL;
+    w->glass_pixels = 1;
+    glyph_window_mark_dirty_rect(w,comp_snapshot(&c,w,shared));
+    assert(!c.band_gid);
+    check_scene();
+
+    int gap = (w->y+151)*PITCH+w->x+101;
+    uint32_t saved = fb[gap];
+    fb[gap] = 0xdeadbeef;
+    shared[20*CW+21] = 0x234567;
+    shared[182*CW+191] = 0xabcdef;
+    glyph_window_mark_dirty_rect(w,comp_snapshot(&c,w,shared));
+    assert(c.band_gid == w->gid && c.bands[0].w == 1 && c.bands[1].w == 1);
+    shared[20*CW+21] = 0x111111;
+    assert(comp_composite(&c) && !c.band_gid && fb[gap] == 0xdeadbeef);
+    fb[gap] = saved;
+    assert(fb[(w->y+GLYPH_TITLEBAR_HEIGHT+GLYPH_BORDER_WIDTH+20)*PITCH+
+              w->x+GLYPH_BORDER_WIDTH+21] == 0x234567);
+    compare_full(__LINE__);
+
+    /* Another update before painting fills the gap without expanding
+     * the overall bounds. It must invalidate the two-band hint. */
+    shared[182*CW+191] = 0x224466;
+    glyph_window_mark_dirty_rect(w,comp_snapshot(&c,w,shared));
+    assert(c.band_gid == w->gid);
+    shared[100*CW+101] = 0x112233;
+    glyph_window_mark_dirty_rect(w,comp_snapshot(&c,w,shared));
+    assert(!c.band_gid);
+    check_scene();
+
+    glyph_window_t *overlay = window("Glass",55,82);
+    overlay->on_render = NULL;
+    overlay->glass_pixels = 1;
+    update(overlay,overlay->dirty_rect,glyph_glass(THEME_SURFACE,GLYPH_GLASS_BODY));
+    check_scene();
+    shared[20*CW+21] ^= 0x00ffff;
+    shared[170*CW+191] ^= 0x00ffff;
+    glyph_window_mark_dirty_rect(w,comp_snapshot(&c,w,shared));
+    assert(c.band_gid == w->gid);
+    check_scene();
+    comp_remove_window(&c,overlay);
+    comp_remove_window(&c,w);
+    free(shared);
+    check_scene();
+}
+
 static void test_chromeless_damage(void)
 {
     glyph_window_t *w = window("Quick Terminal",22,45);
@@ -1103,6 +1157,7 @@ int main(int argc, char **argv)
     test_paint();
     test_materials();
     test_content_damage();
+    test_snapshot_bands();
     test_chromeless_damage();
     test_stack();
     test_quit_confirmation();

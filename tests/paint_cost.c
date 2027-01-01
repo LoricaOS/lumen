@@ -59,7 +59,11 @@ static void submit(glyph_window_t *w)
 {
     memcpy(w->priv,app,w->client_w*w->client_h*4);
 #ifdef SNAPSHOT
+#ifdef LUMEN_DAMAGE_BANDS
+    glyph_rect_t r = comp_snapshot(&scene,w,w->priv);
+#else
     glyph_rect_t r = client_snapshot(w,w->priv);
+#endif
     assert(!glyph_rect_empty(r));
     glyph_window_mark_dirty_rect(w,r);
 #else

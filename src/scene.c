@@ -1,6 +1,7 @@
 /* One painter for full frames, damage, opening windows and interactive drags.
  * Only opted-in clients encode backdrop coverage. Back and fb are XRGB. */
 #include "compositor.h"
+#include "client_damage.h"
 #include "lumen_server.h"
 #include "switcher.h"
 #include <controls.h>
@@ -784,7 +785,7 @@ static int covers(compositor_t *c, glyph_window_t *w, glyph_rect_t r)
  * reconstruct just the affected rectangle bottom-up. Keep read-only blur
  * halos out of both the next pane's damage and the framebuffer write.
  * Return -1 before drawing if a full-stack rebuild is required. */
-static int repair(compositor_t *c, glyph_window_t *under)
+static int repair(compositor_t *c, glyph_window_t *under, const glyph_rect_t *band)
 {
     glyph_rect_t patch[MAX_WINDOWS] = {0}, changed = {0}, samples = {0};
     int first_sample = c->nwindows, last_change = -1;
@@ -794,7 +795,8 @@ static int repair(compositor_t *c, glyph_window_t *under)
         glyph_rect_t box = {w->x,w->y,w->surf_w,w->surf_h};
         glyph_rect_t clip = intersect(box,screen(c));
         if (glyph_rect_empty(clip)) continue;
-        glyph_rect_t local = intersect(w->dirty_rect,(glyph_rect_t){0,0,box.w,box.h});
+        glyph_rect_t local = intersect(band && w->has_dirty ? *band : w->dirty_rect,
+                                       (glyph_rect_t){0,0,box.w,box.h});
         if (w->frosted && !c->disable_software_blur && g_glyph_theme.glass != GLYPH_SOLID) {
             glyph_rect_t pane = {w->blur_cache_x,w->blur_cache_y,w->blur_cache_w,w->blur_cache_h};
             if (!w->blur_cache_valid || pane.x != clip.x || pane.y != clip.y ||
@@ -954,8 +956,35 @@ static int repaint_stack(compositor_t *c, glyph_window_t *under)
     return 1;
 }
 
+/* Never depend on a borrowed window pointer or keep a hint across two
+ * DAMAGE notifications. Competing changes take the usual union path. */
+glyph_rect_t comp_snapshot(compositor_t *c, glyph_window_t *w, const uint32_t *shared)
+{
+    c->band_gid = 0;
+    if (w->has_dirty) return client_snapshot(w,shared);
+    glyph_rect_t r = snapshot_bands(w,shared,c->bands);
+    if (c->bands[0].h) c->band_gid = w->gid;
+    return r;
+}
+
+static int repair_bands(compositor_t *c, glyph_window_t *under, glyph_window_t *w)
+{
+    if (!w || !c->band_gid || c->band_gid != w->gid) return repair(c,under,NULL);
+    glyph_rect_t whole = w->dirty_rect, both = glyph_rect_union(c->bands[0],c->bands[1]);
+    /* Chrome/focus damage since the snapshot expands the union. */
+    if (whole.x != both.x || whole.y != both.y || whole.w != both.w || whole.h != both.h)
+        return repair(c,under,NULL);
+    /* Never change w->dirty_rect: if either band needs a full rebuild,
+     * repaint_stack still sees all the damage. */
+    int a = repair(c,under,&c->bands[0]);
+    if (a < 0) return -1;
+    int b = repair(c,under,&c->bands[1]);
+    return b < 0 ? -1 : (a || b);
+}
+
 int comp_composite(compositor_t *c)
 {
+    glyph_window_t *single = NULL;
     int dirty = 0, moving = 0;
     for (int i = 0; i < c->nwindows; ++i) {
         glyph_window_t *w = c->windows[i];
@@ -967,7 +996,10 @@ int comp_composite(compositor_t *c)
          * the dirty rect before we decide what actually needs painting. */
         if (w->on_render && !w->blit_src) w->on_render(w);
         if (glyph_rect_empty(w->dirty_rect)) w->has_dirty = 0;
-        dirty |= w->has_dirty;
+        if (w->has_dirty) {
+            single = dirty ? NULL : w;
+            dirty = 1;
+        }
     }
     int stable = !moving && !c->ndirty && !c->full_redraw && !c->repaint;
     int painted = 0;
@@ -975,7 +1007,7 @@ int comp_composite(compositor_t *c)
         glyph_window_t *under = comp_window_at(c,c->cursor_x,c->cursor_y);
         painted = -1;
         if (stable && !c->dragging && !c->selecting && c->snap == SNAP_NONE && !c->dnd_active &&
-            !switcher_active() && !screenshot_active()) painted = repair(c,under);
+            !switcher_active() && !screenshot_active()) painted = repair_bands(c,under,single);
         if (painted < 0) painted = repaint_stack(c,under);
         for (int i = 0; i < c->nwindows; ++i) {
             glyph_window_t *w = c->windows[i];
@@ -984,6 +1016,7 @@ int comp_composite(compositor_t *c)
             w->dirty_rect = (glyph_rect_t){0};
         }
     }
+    c->band_gid = 0;
     if (c->preview_dirty || (painted && (c->last_outline.w || c->last_badge.w))) {
         present_guide(c);
         return 1;
