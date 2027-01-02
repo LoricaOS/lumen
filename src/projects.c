@@ -209,9 +209,11 @@ void projects_present(compositor_t *c,glyph_window_t *w,uint64_t attempt,int pla
     comp_restore_frame(c,w,recent[work->kind]);
 }
 
-void projects_forget(compositor_t *c,glyph_window_t *w)
+void projects_forget(glyph_window_t *w,int placed)
 {
-    (void)c;
+    /* A window with a launch-specific layout, such as an example beside
+     * its source, must not replace the user's ordinary window geometry. */
+    if (placed) return;
     const lumen_work_t *work=lumen_window_work(w);
     if (w->presented && project_valid(work))
         recent[work->kind]=(glyph_rect_t){w->x,w->y,w->surf_w,w->surf_h};

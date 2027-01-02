@@ -750,7 +750,7 @@ static int handle_destroy_window(compositor_t *comp, lumen_client_t *cli,
 
         /* comp_remove_window calls glyph_window_destroy(pw->win); after this
          * pw->win is dangling and must not be touched. */
-        projects_forget(comp,pw->win);
+        projects_forget(pw->win,pw->placed);
         comp_remove_window(comp, pw->win);
 
         munmap(pw->shared, bufsz);

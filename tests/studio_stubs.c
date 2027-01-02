@@ -105,11 +105,13 @@ void test_work(compositor_t *c,glyph_window_t *w)
     projects_start(c);
     /* An explicit side wins over a previous ordinary window of this kind. */
     int saved_x=w->x,saved_y=w->y;
-    projects_forget(c,w);
+    projects_forget(w,0);
     int placed=comp_place_window(c,w,LUMEN_WIN_FLAG_PREFER_RIGHT);
     int right_x=w->x;
     projects_present(c,w,0,placed);
     assert(placed && right_x>c->fb.w/2 && w->x==right_x);
+    /* Closing a placed preview must not move the next ordinary window. */
+    projects_forget(w,placed);
     projects_present(c,w,0,0);
     assert(w->x==saved_x && w->y==saved_y);
     assert(projects_save_session(c));
