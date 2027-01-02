@@ -10,19 +10,20 @@
 #include <unistd.h>
 
 enum { WIDTH = 456, HEIGHT = 424, HEADER = 86, ROW = 44, PAD = 22 };
-enum { SEARCH, WINDOWS, SETTINGS, INSTALL, DETAILS };
+enum { SEARCH, WINDOWS, SETTINGS, INSTALL, DETAILS, TOOLS };
 static const struct { const char *label, *icon; } actions[] = {
     [SEARCH]   = { "Find apps and windows", "applications" },
     [WINDOWS]  = { "Switch windows", NULL },
     [SETTINGS] = { "Personalize your desktop", "settings" },
     [INSTALL]  = { "Install LoricaOS", "gui-installer" },
+    [TOOLS]    = { "Developer Tools", "developer-tools" },
     [DETAILS]  = { "System information", "LoricaOS" }
 };
 
 static struct {
     compositor_t *comp;
     glyph_window_t *window;
-    int welcome, live, selected, pressed;
+    int welcome, live, tools, selected, pressed;
     char version[48], cpu[64], memory[48], display[48];
 } panel;
 
@@ -59,12 +60,13 @@ static void system_info(void)
 
 static int rows(void)
 {
-    return panel.welcome ? (panel.live ? 5 : 4) : 1;
+    return panel.welcome ? (panel.live || panel.tools ? 5 : 4) : 1;
 }
 
 static int action(int row)
 {
     if (!panel.welcome || (!panel.live && row == INSTALL)) return DETAILS;
+    if (panel.tools && row == DETAILS) return TOOLS;
     return row;
 }
 
@@ -128,7 +130,7 @@ static void render(glyph_window_t *w)
 
     if (panel.welcome) {
         int y = HEIGHT-86;
-        if (!panel.live)
+        if (!panel.live && !panel.tools)
             glyph_ui_text(&ui,(glyph_rect_t){PAD+4,y-68,WIDTH-2*PAD,32},15,GLYPH_LEFT,
                           "Drag a title to either side to tile. Alt + 0 restores it.",p.muted);
         glyph_ui_text(&ui,(glyph_rect_t){PAD+4,y-32,WIDTH-2*PAD,28},15,GLYPH_LEFT,
@@ -237,6 +239,7 @@ void about_show(compositor_t *c, int welcome)
     panel.pressed = -1;
     glyph_app_t installer;
     panel.live = glyph_apps_find("gui-installer", &installer);
+    panel.tools = !panel.live && glyph_apps_find("developer-tools", &installer);
     system_info();
     if (panel.window) {
         comp_activate_window(c, panel.window->gid);

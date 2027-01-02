@@ -939,8 +939,13 @@ void lumen_server_theme_changed(void)
 static int handle_activate_window(compositor_t *comp, lumen_client_t *cli,
                                   const lumen_activate_window_t *req)
 {
-    (void)cli;
-    comp_activate_window(comp, req->gid);
+    /* Zero is never a global ID. A single-window client can request its
+     * own window after an explicit jump from an associated tool. Per-client
+     * IDs are not global window IDs and must never be used as such. */
+    unsigned gid = req->gid;
+    if (!gid && cli->nwindows == 1 && !cli->windows[0]->win->chromeless)
+        gid = cli->windows[0]->win->gid;
+    if (gid) comp_activate_window(comp, gid);
     return 1;
 }
 
