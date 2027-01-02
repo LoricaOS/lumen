@@ -14,9 +14,18 @@
 #endif
 #ifndef LEGACY
 #include "switcher.h"
+#include "studio.h"
 #include <icons.h>
 #include <material.h>
+/* The RAM benchmark has no Studio or volume overlays. Fail if a case
+ * unexpectedly tries to render or interact with one. */
+int studio_active(void) { return 0; }
+void studio_draw(compositor_t *c) { (void)c; abort(); }
+void studio_mouse(compositor_t *c, int p, int s, int m)
+{ (void)c; (void)p; (void)s; (void)m; abort(); }
+void comp_levels_draw(compositor_t *c) { (void)c; abort(); }
 int switcher_active(void) { return 0; }
+void comp_invoke(compositor_t *c, const char *id) { (void)c; (void)id; }
 void switcher_cancel_quit(compositor_t *c) { (void)c; }
 void switcher_draw(compositor_t *c) { (void)c; }
 void switcher_open(compositor_t *c) { (void)c; abort(); }
@@ -59,7 +68,11 @@ static void submit(glyph_window_t *w)
 {
     memcpy(w->priv,app,w->client_w*w->client_h*4);
 #ifdef SNAPSHOT
+#ifdef LUMEN_DAMAGE_BANDS
+    glyph_rect_t r = comp_snapshot(&scene,w,w->priv);
+#else
     glyph_rect_t r = client_snapshot(w,w->priv);
+#endif
     assert(!glyph_rect_empty(r));
     glyph_window_mark_dirty_rect(w,r);
 #else

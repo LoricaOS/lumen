@@ -128,6 +128,7 @@ show_viewer(compositor_t *comp)
             s_window = NULL;
             return;
         }
+        comp_play_sound("error");
     } else {
         comp_activate_window(comp, s_window->gid);
     }

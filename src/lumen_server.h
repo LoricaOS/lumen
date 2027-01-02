@@ -4,9 +4,12 @@
 
 #include "compositor.h"
 
-#define LUMEN_MAX_CLIENTS 8
+#define LUMEN_MAX_CLIENTS MAX_WINDOWS
 
+void lumen_pointer_modifiers(uint8_t bits);
 int lumen_server_init(int bound_fd);
+void lumen_server_greet(compositor_t *comp, int listen_fd);
+int lumen_server_panels_visible(void);
 int lumen_server_tick(compositor_t *comp, int listen_fd);
 /* Ask the first unsaved document to resolve its close before session exit. */
 int lumen_review_changes(compositor_t *comp);
@@ -34,6 +37,7 @@ void lumen_proxy_request_resize(glyph_window_t *win, int cw, int ch);
  * this once per frame when comp->windows_changed is set. */
 void lumen_server_push_window_list(compositor_t *comp);
 void lumen_server_theme_changed(void);
+int lumen_server_shutter(void);
 
 /* Push the focused window's menu to the desktop shell (is_shell clients).
  * Same call site/trigger as lumen_server_push_window_list. */
@@ -42,6 +46,10 @@ void lumen_server_push_focused_menu(compositor_t *comp);
  * cancels navigation. Returns nonzero if the key belongs to the bar. */
 enum { SHELL_MENU_KEY = 0xf5 }; /* Alt+/; follows the four arrow codes */
 int lumen_shell_key(compositor_t *comp, unsigned key);
+/* A borrowed view of the focused application's published commands, valid
+ * until the next server tick. Command dispatch rechecks membership. */
+const lumen_set_menu_t *lumen_focused_menu(compositor_t *comp);
+int lumen_run_command(compositor_t *comp, uint32_t command);
 
 /* Drag-and-drop event delivery to proxy windows (called from the
  * compositor while it brokers a drag). x,y are window-local; the

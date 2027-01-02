@@ -15,6 +15,7 @@
 #include <font.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <time.h>
 
 /* The single in-process terminal window (the dropdown). The selection /
  * write helpers below are called from main.c with comp.focused, which
@@ -63,12 +64,49 @@ term_mouse_up(glyph_window_t *win, int x, int y)
         glyph_window_mark_all_dirty(win);
 }
 
+static long scroll_time(void)
+{
+    struct timespec t = {0};
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000L + t.tv_nsec / 1000000L;
+}
+
 static void
 term_scroll_cb(glyph_window_t *win, int direction)
 {
     glyph_term_t *tp = term_of(win);
-    if (tp && glyph_term_scroll(tp, direction))
+    if (tp && glyph_term_wheel(tp, direction, scroll_time()))
         glyph_window_mark_all_dirty(win);
+}
+
+/* Include one row on either side for ink crossing cell boundaries. */
+static void damage_row(glyph_window_t *win, glyph_term_t *tp, int row)
+{
+    if (row < 0 || row >= tp->rows || tp->sel_active ||
+        tp->pad_y + tp->rows*tp->cell_h > win->surf_h) {
+        glyph_window_mark_all_dirty(win);
+        return;
+    }
+    int y = tp->pad_y + (row ? row-1 : 0)*tp->cell_h;
+    int bottom = tp->pad_y + (row+2 < tp->rows ? row+2 : tp->rows)*tp->cell_h;
+    glyph_window_mark_dirty_rect(win,(glyph_rect_t){0,y,win->surf_w,bottom-y});
+}
+
+int terminal_scroll_tick(glyph_window_t *win)
+{
+    glyph_term_t *tp = term_of(win);
+    if (!tp || !win->visible) return 0;
+    if (tp->scrolling && glyph_term_scroll_tick(tp, scroll_time()))
+        glyph_window_mark_all_dirty(win);
+    /* The regular idle poll is sufficient for blinking. Only scrolling
+     * should keep the compositor on the animation clock. */
+    int style = glyph_theme_term_cursor();
+    int restyle = tp->cursor_style != style;
+    glyph_term_set_cursor_style(tp,style);
+    glyph_term_set_cursor_blink(tp,glyph_theme_term_blink());
+    if (restyle || glyph_term_cursor_changed(tp))
+        damage_row(win,tp,tp->cy);
+    return tp->scrolling;
 }
 
 /* ---- Public API (called from main.c) ---- */
@@ -85,16 +123,7 @@ void terminal_write(glyph_window_t *win, const char *data, int len)
         win->admin = admin_now;
         row = -1;
     }
-    /* Prompt editing usually redraws one line. Include a cell of vertical
-     * overscan for font bearings; keep the old cursor in the update too. */
-    if (row < 0) glyph_window_mark_all_dirty(win);
-    else {
-        int y = tp->pad_y + (row-1)*tp->cell_h;
-        int bottom = y + 3*tp->cell_h;
-        if (y < 0) y = 0;
-        if (bottom > win->surf_h) bottom = win->surf_h;
-        glyph_window_mark_dirty_rect(win,(glyph_rect_t){0,y,win->surf_w,bottom-y});
-    }
+    damage_row(win,tp,row);
 }
 
 int
@@ -130,6 +159,14 @@ dropdown_render_content(glyph_window_t *win)
 {
     surface_t *s = &win->surface;
     glyph_term_t *tp = win->priv;
+    /* The compositor may have combined several updates. Keep the glass
+     * and header only if the cursor band covers the entire dirty area. */
+    int y, h;
+    glyph_rect_t dirty;
+    if (glyph_window_get_dirty_rect(win,&dirty) && dirty.h < s->h &&
+        glyph_term_render_cursor_row(tp,s,&y,&h) &&
+        dirty.y >= y && dirty.y+dirty.h <= y+h)
+        return;
     glyph_term_render(tp, s, 0, 0, s->w, s->h);
     glyph_ui_t ui = {0};
     glyph_ui_begin_glass(&ui,s,s->w*CELL_FONT/tp->font_px);
@@ -172,6 +209,8 @@ terminal_create_dropdown(int screen_w, int screen_h, int *shell_pid)
     if (!tp) return NULL;
     tp->glass = 1;
     tp->font_px = font;
+    glyph_term_set_cursor_style(tp,glyph_theme_term_cursor());
+    glyph_term_set_cursor_blink(tp,glyph_theme_term_blink());
 
     /* Create a glyph window */
     glyph_window_t *win = glyph_window_create("Dropdown", dd_w - 2 * GLYPH_BORDER_WIDTH,

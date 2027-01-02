@@ -7,7 +7,7 @@
 #   bin/lumen                       the compositor (stripped)
 #   etc/aegis/caps.d/lumen          its least-privilege compositor policy
 #   usr/share/fonts/                Lorica Sans and Lorica Mono
-#   usr/share/logo.raw, wallpaper.png, dawn.png, ridge.png
+#   usr/share/logo.png, logo.raw, wallpaper.png, dawn.png, ridge.png
 #   usr/share/icons/lorica/LoricaOS.png    shell and Welcome badge
 set -eu
 cd "$(dirname "$0")/.."
@@ -30,7 +30,7 @@ cp pkg/caps.d/lumen "$STAGE/etc/aegis/caps.d/lumen"
 install -m 0644 assets/LoricaSans-Regular.ttf assets/LoricaMono-Regular.ttf "$STAGE/usr/share/fonts/"
 mkdir -p "$STAGE/usr/share/icons/lorica"
 cp assets/LoricaOS.png "$STAGE/usr/share/icons/lorica/"
-cp assets/logo.raw "$STAGE/usr/share/"
+cp assets/logo.png assets/logo.raw "$STAGE/usr/share/"
 install -m 0644 assets/afterglow.png "$STAGE/usr/share/wallpaper.png"
 install -m 0644 assets/dawn.png "$STAGE/usr/share/dawn.png"
 python3 tools/pack-wallpaper.py assets/wallpaper.raw "$STAGE/usr/share/ridge.png"

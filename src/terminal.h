@@ -11,6 +11,7 @@
 
 glyph_window_t *terminal_create_dropdown(int screen_w, int screen_h, int *shell_pid);
 void terminal_write(glyph_window_t *win, const char *data, int len);
+int terminal_scroll_tick(glyph_window_t *win);
 
 /* Selection / clipboard helpers */
 int terminal_has_selection(glyph_window_t *win);

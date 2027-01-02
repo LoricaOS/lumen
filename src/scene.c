@@ -1,8 +1,10 @@
 /* One painter for full frames, damage, opening windows and interactive drags.
  * Only opted-in clients encode backdrop coverage. Back and fb are XRGB. */
 #include "compositor.h"
+#include "client_damage.h"
 #include "lumen_server.h"
 #include "switcher.h"
+#include "studio.h"
 #include <controls.h>
 #include <font.h>
 #include <icons.h>
@@ -91,10 +93,24 @@ static void background(compositor_t *c, glyph_rect_t r)
             for (int x = 0; x < r.w; ++x) row[x] = col;
         }
     }
+    for (int i=0; i<c->npins; ++i) {
+        const desktop_pin_t *p = &c->pins[i];
+        int left = max(r.x,p->x), right = min(r.x+r.w,p->x+p->image.w);
+        if (left>=right) continue;
+        for (int y=max(r.y,p->y); y<min(r.y+r.h,p->y+p->image.h); ++y) {
+            const uint32_t *row = p->image.buf + (y-p->y)*p->image.pitch;
+            for (int x=left; x<right; ++x)
+                if (row[x-p->x]!=C_PANEL_CLEAR) s->buf[y*s->pitch+x]=row[x-p->x];
+        }
+    }
 }
 
 static unsigned long long now_ms(void)
 {
+#ifdef LUMEN_DISPLAY_TEST
+    extern uint64_t test_scene_time_ms;
+    if (test_scene_time_ms) return test_scene_time_ms;
+#endif
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return ts.tv_sec * 1000ULL + ts.tv_nsec / 1000000;
@@ -116,6 +132,53 @@ static int remaining(uint64_t elapsed, int duration)
     return (t*t*(768-2*t) + 32768) >> 16;
 }
 
+static void damage_motion(compositor_t *c)
+{
+    window_motion_t *m = &c->motion;
+    glyph_rect_t r = m->frame;
+    add_dirty(c,(glyph_rect_t){r.x-SHADOW,r.y-SHADOW,r.w+2*SHADOW,
+                               r.h+2*SHADOW+OFFSET},m->slot);
+}
+
+void comp_finish_motion(compositor_t *c)
+{
+    window_motion_t *m = &c->motion;
+    if (!m->image.buf) return;
+    damage_motion(c);
+    if (m->kind == MOTION_RESIZE || m->kind == MOTION_RESTORE)
+        for (int i = 0; i < c->nwindows; ++i)
+            if (c->windows[i]->gid == m->gid) comp_damage_window(c,c->windows[i]);
+    free(m->image.buf);
+    *m = (window_motion_t){0};
+}
+
+static int between(int from, int to, int left)
+{
+    return (from*left + to*(256-left) + 128) >> 8;
+}
+
+static int step_motion(compositor_t *c, uint64_t now)
+{
+    window_motion_t *m = &c->motion;
+    if (!m->image.buf) return 0;
+    int duration = m->kind == MOTION_CLOSE ? 105 : m->kind == MOTION_RESIZE ? 145 : 165;
+    int left = remaining(now-m->started,duration);
+    if (!left || !glyph_theme_animations() || c->frame || c->drag_win || switcher_active() ||
+        (m->kind != MOTION_CLOSE && (m->slot >= c->nwindows ||
+         c->windows[m->slot]->gid != m->gid))) {
+        comp_finish_motion(c);
+        return 0;
+    }
+    damage_motion(c);
+    glyph_rect_t a = m->from, b = m->to;
+    m->frame = (glyph_rect_t){between(a.x,b.x,left),between(a.y,b.y,left),
+                              between(a.w,b.w,left),between(a.h,b.h,left)};
+    m->alpha = m->kind == MOTION_RESIZE ? 256 : m->kind == MOTION_RESTORE ?
+               min(256,(256-left)*2) : m->kind == MOTION_MINIMIZE ? min(256,left*2) : left;
+    damage_motion(c);
+    return 1;
+}
+
 void comp_start_focus_anim(compositor_t *c)
 {
     if (!glyph_theme_animations() || !c->focused || c->focused->anim) return;
@@ -124,21 +187,80 @@ void comp_start_focus_anim(compositor_t *c)
     c->preview_dirty = 1;
 }
 
+enum { SHOT_WIDTH = 260, FLASH_MS = 100, PREVIEW_MS = 2000 };
+
+void comp_start_screenshot(compositor_t *c)
+{
+    comp_show_screenshot(c,NULL);
+}
+
+/* The studio supplies its unobscured output, including marks and crop.
+ * NULL keeps the display-capture path for other callers. */
+void comp_show_screenshot(compositor_t *c, const surface_t *shot)
+{
+    int sw = shot ? shot->w : c->fb.w, sh = shot ? shot->h : c->fb.h;
+    int w = min(SHOT_WIDTH,sw), h = max(1,w*sh/sw);
+    int limit = max(1,min(200,c->fb.h-40));
+    if (h > limit) { h = limit; w = max(1,h*sw/sh); }
+    free(c->shot_thumb.buf);
+    uint32_t *pixels = malloc((size_t)w*h*sizeof(*pixels));
+    c->shot_thumb = (surface_t){.buf=pixels,.w=w,.h=h,.pitch=w};
+    if (pixels)
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) {
+                int sx = x*sw/w, sy = y*sh/h;
+                pixels[y*w+x] = shot ? shot->buf[sy*shot->pitch+sx] : comp_display_pixel(c,sx,sy);
+            }
+    c->shot_started = now_ms();
+    if (c->shot_flash) c->repaint = 1;
+    c->shot_flash = glyph_theme_animations() ? 230 : 0;
+    c->preview_dirty = 1;
+}
+
 int comp_has_anim(compositor_t *c)
 {
     unsigned long long now = now_ms();
-    int active = 0;
+    int active = step_motion(c,now);
+    if (c->desk_ease) {
+        c->desk_ease = glyph_theme_animations() && !c->drag_win && !c->frame &&
+                       !switcher_active() && !studio_active() ?
+                       remaining(now-c->desk_started,180) : 0;
+        /* Moving glass samples its final geometry. Refresh the actual
+         * backdrop once on arrival, not at each intermediate position. */
+        if (c->desk_ease) c->repaint = active = 1;
+        else c->full_redraw = 1;
+    }
+    uint64_t age = now-c->shot_started;
+    if (c->shot_flash) {
+        c->shot_flash = glyph_theme_animations() && age < FLASH_MS ?
+                        230*(FLASH_MS-(int)age)/FLASH_MS : 0;
+        c->repaint = 1; /* also erase the last flash without invalidating glass */
+        active |= c->shot_flash != 0;
+    }
+    if (c->shot_thumb.buf && age >= PREVIEW_MS) {
+        free(c->shot_thumb.buf);
+        c->shot_thumb = (surface_t){0};
+        c->preview_dirty = 1;
+    }
+    if (c->dawn_started) {
+        c->full_redraw = 1; /* also replace the very last tinted frame */
+        unsigned duration = c->from_greeter ? GLYPH_HANDOFF_MS : GLYPH_DAWN_MS;
+        if (!glyph_theme_animations() || now-c->dawn_started >= duration)
+            c->dawn_started = 0;
+        else active = 1;
+    }
     if (c->focus_glow) {
         int show = glyph_theme_animations() && c->focused && !c->drag_win &&
                    !c->frame && !switcher_active();
         c->focus_glow = show ? remaining(now-c->focus_started,FOCUS_MS) : 0;
         c->preview_dirty = 1;
-        active = c->focus_glow != 0;
+        active |= c->focus_glow != 0;
     }
     for (int i = 0; i < c->nwindows; ++i) {
         glyph_window_t *w = c->windows[i];
         if (!w->anim) continue;
-        if (!glyph_theme_animations() || now - w->anim_t0_ms >= OPEN_MS || !w->visible) {
+        if (!glyph_theme_animations() || now - w->anim_t0_ms >= OPEN_MS ||
+            !w->visible || c->drag_win == w || c->content_drag_win == w) {
             w->anim = 0;
             /* The final frame is new to windows above it, but we sampled
              * our own backdrop at this resting position from the start. */
@@ -147,7 +269,7 @@ int comp_has_anim(compositor_t *c)
         } else
             active = 1;
     }
-    return active || screenshot_active();
+    return active;
 }
 
 /* Layout and input use the same right-aligned controls. Fixed-size windows
@@ -447,12 +569,102 @@ static void interior(uint32_t *dst, const uint32_t *row, const uint32_t *blur,
     }
 }
 
+/* Freeze only the client and its frame. Reading the desktop would capture
+ * overlapping windows, menus and the cursor. Resolve materials just once. */
+surface_t comp_snapshot_window(compositor_t *c, const glyph_window_t *w)
+{
+    glyph_rect_t box = {w->x,w->y,w->surf_w,w->surf_h};
+    if (w->chromeless || !w->surface.buf || w->blit_src || glyph_rect_empty(box))
+        return (surface_t){0};
+    uint32_t *pixels = malloc((size_t)box.w*box.h*sizeof(*pixels));
+    if (!pixels) return (surface_t){0};
+    uint32_t tint = glyph_theme_light() ? THEME_SURFACE : C_TERM_BG;
+    int cached = w->blur_cache_valid && w->blur_cache_x == box.x && w->blur_cache_y == box.y &&
+                 w->blur_cache_w == box.w && !c->disable_software_blur && g_glyph_theme.glass != GLYPH_SOLID;
+    for (int y = 0; y < box.h; ++y) {
+        uint32_t *dst = pixels+y*box.w;
+        const uint32_t *blur = cached && y < w->blur_cache_h ? w->blur_cache+y*box.w : NULL;
+        int material = w->glass_pixels || y < GLYPH_TITLEBAR_HEIGHT+GLYPH_BORDER_WIDTH;
+        if (!material && w->frosted && !blur)
+            for (int x = 0; x < box.w; ++x) dst[x] = tint;
+        interior(dst,w->surface.buf+y*w->surface.pitch,blur,box.w,material,w->frosted,
+                 w->priv ? C_TERM_BG : C_SHADOW,tint,256,0);
+    }
+    return (surface_t){pixels,box.w,box.h,box.w};
+}
+
+void comp_start_motion(compositor_t *c, glyph_window_t *w, enum motion_kind kind, glyph_rect_t target)
+{
+    comp_finish_motion(c);
+    if (!glyph_theme_animations() || !w->visible || !w->presented || w->chromeless ||
+        !w->surface.buf || w->blit_src) return;
+    int slot = 0;
+    while (slot < c->nwindows && c->windows[slot] != w) ++slot;
+    if (slot == c->nwindows) return;
+    glyph_rect_t box = {w->x,w->y,w->surf_w,w->surf_h};
+    if (kind == MOTION_CLOSE) {
+        int x = box.w/35, y = box.h/35;
+        target = (glyph_rect_t){box.x+x,box.y+y+LIFT,box.w-2*x,box.h-2*y};
+    } else if (kind == MOTION_MINIMIZE || kind == MOTION_RESTORE) {
+        int width = max(1,box.w/5), height = max(1,box.h/5);
+        target = (glyph_rect_t){(c->back.w-width)/2,
+                                c->back.h-WORK_BOTTOM_RESERVE/2-height/2,width,height};
+    }
+    if (glyph_rect_empty(box) || glyph_rect_empty(target)) return;
+    surface_t image = comp_snapshot_window(c,w);
+    if (!image.buf) return;
+    w->anim = 0;
+    int restore = kind == MOTION_RESTORE;
+    c->motion = (window_motion_t){
+        .image = image, .kind = kind, .gid = w->gid, .slot = slot,
+        .started = now_ms(), .from = restore ? target : box, .to = restore ? box : target,
+        .frame = restore ? target : box, .alpha = restore ? 0 : 256
+    };
+    damage_motion(c);
+}
+
 /* Coverage of the outer arc (and its one-pixel inner rim), using squared
  * distance and a one-pixel transition centred on the ideal curve. */
 static int coverage(int d2, int radius)
 {
     int outer = 2 * radius + 1;
     return min(256, max(0, (outer * outer - d2) * 32 / max(1, radius)));
+}
+
+static void paint_motion(compositor_t *c)
+{
+    window_motion_t *m = &c->motion;
+    glyph_rect_t r = m->frame, clip = intersect(r,screen(c));
+    if (!m->alpha || glyph_rect_empty(clip)) return;
+    int radius = min(R_LG,min(r.w,r.h)/2);
+    shadow(&c->back,r,radius,112*m->alpha/256,screen(c));
+    int step = (m->image.w << 16)/r.w;
+    for (int y = clip.y; y < clip.y+clip.h; ++y) {
+        int py = y-r.y, ey = min(py,r.h-1-py);
+        const uint32_t *src = m->image.buf + ((2*py+1)*m->image.h/(2*r.h))*m->image.pitch;
+        uint32_t *dst = c->back.buf + y*c->back.pitch;
+        int sx = (clip.x-r.x)*step + step/2;
+        if (ey >= radius && m->alpha == 256) {
+            if (r.w == m->image.w)
+                memcpy(dst+clip.x,src+(clip.x-r.x),clip.w*sizeof(*src));
+            else
+                for (int x = clip.x; x < clip.x+clip.w; ++x, sx += step)
+                    dst[x] = src[sx>>16];
+            continue;
+        }
+        for (int x = clip.x; x < clip.x+clip.w; ++x, sx += step) {
+            int a = m->alpha;
+            if (ey < radius) {
+                int ex = min(x-r.x,r.x+r.w-1-x);
+                if (ex < radius) {
+                    int dx = 2*(radius-ex)-1, dy = 2*(radius-ey)-1;
+                    a = a*coverage(dx*dx+dy*dy,radius) >> 8;
+                }
+            }
+            uint32_t col = src[sx>>16];
+            dst[x] = a == 256 ? col : mix(dst[x],col,a);
+        }
+    }
 }
 
 static void paint_window(compositor_t *c, glyph_window_t *w, enum control hover,
@@ -476,7 +688,12 @@ static void paint_window(compositor_t *c, glyph_window_t *w, enum control hover,
     int cached = reuse ? w->blur_cache_valid && w->frosted && !c->disable_software_blur &&
                          g_glyph_theme.glass != GLYPH_SOLID : glass(c,w,pane,src,key);
     int alpha = 256;
-    if (w->anim) {
+    if (c->desk_ease && !w->chromeless) {
+        int dx = c->desk_direction * ((28*c->desk_ease+128)/256);
+        r.x += dx;
+        pane.x += dx;
+        alpha -= c->desk_ease*3/4;
+    } else if (w->anim) {
         int ease = remaining(now_ms()-w->anim_t0_ms,OPEN_MS);
         int lift = r.y < 0 ? 0 : (LIFT*ease+128)/256;
         r.y += lift;
@@ -596,11 +813,12 @@ static int damaged(compositor_t *c, glyph_rect_t r)
     return 0;
 }
 
-/* For geometry, animation and overlays we paint whole surfaces. Restore
- * their whole underlay too, transitively:
- * otherwise a partial frame blends new shadows over old ones and a blur can
- * sample the previous frame's foreground. Disjoint stacks stay untouched. */
-static void collect_damage(compositor_t *c, int paint[MAX_WINDOWS])
+/* A new backdrop needs its entire underlay, so a blur cannot sample
+ * last frame's foreground. A stable window with a reusable backdrop can
+ * instead be clipped to one damage rectangle, even under a moving window.
+ * Multiple rectangles may overlap, so keep whole layers for that case. */
+enum paint_area { SKIP, WHOLE, CLIPPED };
+static void collect_damage(compositor_t *c, enum paint_area paint[MAX_WINDOWS])
 {
     int backdrop_changed[MAX_WINDOWS] = {0};
     for (int i = 0; i < c->nwindows; ++i) {
@@ -620,21 +838,118 @@ static void collect_damage(compositor_t *c, int paint[MAX_WINDOWS])
         added = 0;
         for (int i = 0; i < c->nwindows; ++i) {
             glyph_window_t *w = c->windows[i];
-            if (paint[i] || !w->visible || !w->presented) continue;
+            if (paint[i] == WHOLE || !w->visible || !w->presented) continue;
+            /* Only the moving snapshot is visible until comp_finish_motion. */
+            if (c->motion.image.buf && c->motion.slot == i && c->motion.gid == w->gid) continue;
             glyph_rect_t r = comp_window_bounds(w);
-            if (!c->full_redraw && !c->repaint && !w->anim && !w->has_dirty && !damaged(c, r)) continue;
-            paint[i] = added = 1;
+            if (!c->full_redraw && !c->repaint && !w->anim && !w->has_dirty) {
+                if (!damaged(c,r)) continue;
+                if (c->ndirty == 1 && !c->dragging && !backdrop_changed[i] &&
+                    (!w->frosted || w->blur_cache_valid || c->disable_software_blur ||
+                     g_glyph_theme.glass == GLYPH_SOLID)) {
+                    paint[i] = CLIPPED;
+                    continue;
+                }
+            }
+            paint[i] = WHOLE;
+            added = 1;
             comp_add_dirty(c, r);
         }
     } while (added);
     /* Overlays are above every window; refreshing them does not change
      * any underlying glass. Expand the paint set, not the invalidation. */
     if (c->full_redraw || c->repaint || (c->ndirty &&
-        (switcher_active() || c->selecting || c->snap != SNAP_NONE || c->dnd_active))) {
+        (switcher_active() || studio_active() || c->level_visible || c->frame == FRAME_DESKS ||
+         c->selecting || c->snap != SNAP_NONE || c->dnd_active))) {
         for (int i = 0; i < c->nwindows; ++i)
-            paint[i] = c->windows[i]->visible && c->windows[i]->presented;
+            paint[i] = c->windows[i]->visible && c->windows[i]->presented ? WHOLE : SKIP;
         c->dirty_rects[0] = (glyph_rect_t){ 0, 0, c->back.w, c->back.h };
         c->ndirty = 1;
+    }
+}
+
+/* Miniatures use the existing surfaces and their real stacking order.
+ * No desktop screenshots, retained client buffers or full-sized copies. */
+static int desk_miniature(compositor_t *c, glyph_ui_t *ui, glyph_rect_t area, int desk)
+{
+    glyph_rect_t p = glyph_pixels(ui,area);
+    int sw = c->fb.w, sh = c->fb.h, count = 0;
+    uint32_t hi, lo;
+    glyph_theme_gradient(glyph_theme_wallpaper(),glyph_theme_light(),&hi,&lo);
+    for (int y = 0; y < p.h; ++y) {
+        uint32_t *line = c->back.buf + (p.y+y)*c->back.pitch + p.x;
+        const uint32_t *photo = c->wallpaper.pixels;
+        for (int x = 0; x < p.w; ++x)
+            line[x] = photo ? photo[(y*sh/p.h)*sw + x*sw/p.w] :
+                              mix(hi,lo,y*256/p.h);
+    }
+    for (int i = 0; i < c->nwindows; ++i) {
+        glyph_window_t *w = c->windows[i];
+        if (w->chromeless || !w->presented || comp_window_desk(c,w) != desk) continue;
+        ++count;
+        if (w->minimized) continue;
+        int x = max(0,w->x), y = max(0,w->y);
+        int dx = p.x+x*p.w/sw, dy = p.y+y*p.h/sh;
+        int width = p.x+min(sw,w->x+w->surf_w)*p.w/sw-dx;
+        int height = p.y+min(sh,w->y+w->surf_h)*p.h/sh-dy;
+        if (width < 6 || height < 8) continue;
+        int title = min(height-2,max(3,p.h*GLYPH_TITLEBAR_HEIGHT/sh));
+        draw_fill_rect(&c->back,dx,dy,width,height,ui->colors.raised);
+        comp_draw_preview(&c->back,w,(glyph_rect_t){dx+1,dy+title,width-2,height-title-1},
+                          ui->colors.canvas);
+        draw_rect(&c->back,dx,dy,width,height,w == c->focused ? ui->colors.accent : ui->colors.line);
+    }
+    return count;
+}
+
+static void draw_desks(compositor_t *c)
+{
+    glyph_ui_t ui = {0};
+    glyph_ui_begin(&ui,&c->back,comp_ui_width(c));
+    glyph_colors_t p = ui.colors;
+    glyph_rect_t first = comp_desk_card(c,0);
+    glyph_rect_t box = {first.x-20,first.y-64,ui.width-2*first.x+40,first.h+128};
+    draw_blend_rect(&c->back,0,0,c->fb.w,c->fb.h,0x06091b,105);
+    glyph_ui_box(&ui,box,22,p.canvas);
+    glyph_ui_outline(&ui,box,22,1,p.line);
+    glyph_ui_heading(&ui,(glyph_rect_t){first.x,box.y+10,box.w-40,44},
+                     26,GLYPH_LEFT,"Desktops",p.ink);
+    for (int i = 0; i < DESK_COUNT; ++i) {
+        glyph_rect_t card = comp_desk_card(c,i);
+        int selected = i == c->desk_selection;
+        glyph_ui_box(&ui,card,14,selected ? p.tint : p.raised);
+        glyph_ui_outline(&ui,card,14,selected ? 2 : 1,selected ? p.accent : p.line);
+        glyph_rect_t label = {card.x+12,card.y+4,card.w-24,30};
+        if (i == c->desk) {
+            glyph_ui_symbol(&ui,(glyph_rect_t){label.x+label.w-18,label.y+6,18,18},
+                            GLYPH_CHECK,p.accent);
+            label.w -= 22;
+        }
+        glyph_ui_heading(&ui,label,17,GLYPH_LEFT,c->desk_names[i],selected ? p.accent : p.ink);
+        int n = desk_miniature(c,&ui,(glyph_rect_t){card.x+12,card.y+36,card.w-24,card.h-70},i);
+        label = (glyph_rect_t){card.x+12,card.y+card.h-34,card.w-24,32};
+        char detail[48];
+        snprintf(detail,sizeof(detail),"%d    ·    %d window%s",i+1,n,n == 1 ? "" : "s");
+        glyph_ui_text(&ui,label,14,GLYPH_LEFT,detail,p.muted);
+    }
+    glyph_rect_t hint = {first.x,first.y+first.h+11,box.w-40,40};
+    if (c->desk_renaming) {
+        glyph_rect_t field = hint;
+        field.w /= 2;
+        glyph_ui_box(&ui,field,9,p.recessed);
+        glyph_ui_outline(&ui,field,9,1,p.accent);
+        char edit[DESK_NAME+2];
+        snprintf(edit,sizeof(edit),"%s|",c->desk_edit);
+        glyph_ui_text(&ui,(glyph_rect_t){field.x+12,field.y,field.w-24,field.h},
+                      17,GLYPH_LEFT,edit,p.ink);
+        hint.x += field.w+12;
+        hint.w -= field.w+12;
+        glyph_ui_text(&ui,hint,15,GLYPH_RIGHT,"Enter   Save name      Esc   Cancel",p.muted);
+    } else {
+        const char *help = c->focused ?
+            "1–4   Select       Enter   Switch       M   Move window       R   Rename       Esc   Close" :
+            "1–4   Select       Enter   Switch       R   Rename       Esc   Close";
+        glyph_ui_text(&ui,hint,15,GLYPH_CENTER,help,p.muted);
     }
 }
 
@@ -649,7 +964,8 @@ static void overlays(compositor_t *c)
         draw_blend_rounded_rect(s,r.x+gap,r.y+gap,r.w-2*gap,r.h-2*gap,R_LG,THEME_ACCENT,66);
         draw_rounded_outline(s,r.x+gap,r.y+gap,r.w-2*gap,r.h-2*gap,R_LG,2,ui.colors.accent);
         const char *hint = c->snap == SNAP_LEFT ? "Tile left" :
-                           c->snap == SNAP_RIGHT ? "Tile right" : "Maximize";
+                           c->snap == SNAP_RIGHT ? "Tile right" :
+                           c->snap == SNAP_TOP ? "Maximize" : "Quarter tile";
         int width = glyph_ui_width(&ui,17,hint)+40;
         int x = (r.x+r.w/2)*ui.width/s->w-width/2;
         int y = (r.y+r.h/2)*ui.width/s->w-18;
@@ -657,6 +973,17 @@ static void overlays(compositor_t *c)
         glyph_ui_box(&ui,label,18,ui.colors.canvas);
         glyph_ui_outline(&ui,label,18,1,ui.colors.accent);
         glyph_ui_heading(&ui,label,17,GLYPH_CENTER,hint,ui.colors.ink);
+        glyph_window_t *other = comp_tile_partner(c,c->drag_win);
+        if (other && c->snap != SNAP_TOP) {
+            char pair[96];
+            snprintf(pair,sizeof(pair),"Alt H    Pair with %s",other->title);
+            int span = min(glyph_ui_width(&ui,15,pair)+30,r.w*ui.width/s->w-28);
+            glyph_rect_t pill = {x+(width-span)/2,y+42,span,30};
+            glyph_ui_box(&ui,pill,15,ui.colors.canvas);
+            pill.x += 10;
+            pill.w -= 20;
+            glyph_ui_text(&ui,pill,15,GLYPH_CENTER,pair,ui.colors.accent);
+        }
     }
     if (c->selecting) {
         int x = min(c->sel_x0, c->sel_x1), y = min(c->sel_y0, c->sel_y1);
@@ -672,8 +999,18 @@ static void overlays(compositor_t *c)
         draw_rounded_rect(s, x, y, width, 30, R_MD, THEME_ACCENT);
         draw_text_ui_elided(s, x + 12, y + 7, width - 24, c->dnd_label, THEME_TEXT_ON_ACCENT);
     }
+    if (c->desk_ease) {
+        for (int i = 0; i < DESK_COUNT; ++i)
+            draw_blend_rounded_rect(s,s->w/2-36+i*18,s->h-WORK_BOTTOM_RESERVE-18,
+                                    13,5,2,i == c->desk ? THEME_ACCENT : THEME_TEXT,
+                                    min(255,2*c->desk_ease));
+    }
+    if (c->frame == FRAME_DESKS) draw_desks(c);
     if (switcher_active()) switcher_draw(c);
-    screenshot_draw_overlay(c);
+    if (c->level_visible) comp_levels_draw(c);
+    if (c->shot_flash)
+        draw_blend_rect(s,0,0,s->w,s->h,0x00ffffff,c->shot_flash);
+    if (studio_active()) studio_draw(c);
 }
 
 static uint32_t warm_color(uint32_t p)
@@ -682,18 +1019,54 @@ static uint32_t warm_color(uint32_t p)
            ((p & 255) * 200 >> 8);
 }
 
+/* Accumulate actual framebuffer writes, including the individual changed
+ * rows of a sparse repair. Keep far-apart regions separate. At the ABI
+ * limit, grow the cheapest box instead of dropping the rest of the frame. */
+glyph_rect_t comp_fb_damage(compositor_t *c, glyph_rect_t r)
+{
+    r = intersect(r,screen(c));
+    if (glyph_rect_empty(r)) return (glyph_rect_t){0};
+    if (c->full_only || (r.w == c->fb.w && r.h == c->fb.h)) {
+        c->updates[0] = screen(c);
+        c->nupdates = 1;
+        return r;
+    }
+    int best = 0;
+    int64_t extra = INT64_MAX;
+    for (int i = c->nupdates-1; i >= 0; --i) {
+        glyph_rect_t a = c->updates[i], both = glyph_rect_union(a,r);
+        int64_t cost = (int64_t)both.w*both.h - (int64_t)a.w*a.h;
+        /* Text and curves have ragged edges. For adjacent rows it is
+         * cheaper to include up to a page of unchanged pixels than to
+         * issue a separate transfer and flush for every few scanlines.
+         * Leave distant damage (e.g. a status line) separate. */
+        int adjacent = a.y+a.h == r.y || r.y+r.h == a.y;
+        int slack = adjacent && a.x < r.x+r.w && r.x < a.x+a.w ? 1024 : 16;
+        if (cost <= (int64_t)r.w*r.h + slack) {
+            c->updates[i] = both;
+            return r;
+        }
+        if (cost < extra) { best = i; extra = cost; }
+    }
+    if (c->nupdates < MAX_PRESENT_RECTS) c->updates[c->nupdates++] = r;
+    else c->updates[best] = glyph_rect_union(c->updates[best],r);
+    return r;
+}
+
 static void present(compositor_t *c, glyph_rect_t r)
 {
-    int warm = glyph_theme_night_light();
-    if (r.x < 0) { r.w += r.x; r.x = 0; }
-    if (r.y < 0) { r.h += r.y; r.y = 0; }
-    r.w = min(r.w,c->fb.w-r.x);
-    r.h = min(r.h,c->fb.h-r.y);
+    r = comp_fb_damage(c,r);
     if (glyph_rect_empty(r)) return;
+    int warm = glyph_theme_night_light();
     for (int y = r.y; y < r.y + r.h; ++y) {
         uint32_t *dst = c->fb.buf + y * c->fb.pitch + r.x;
         uint32_t *src = c->back.buf + y * c->back.pitch + r.x;
-        if (!warm) {
+        if (c->dim) {
+            /* Dimming is applied to each output region, never accumulated
+             * in the scene, thumbnails or captured documents. */
+            for (int x=0; x<r.w; ++x)
+                dst[x]=mix(warm ? warm_color(src[x]) : src[x],0,c->dim);
+        } else if (!warm) {
             memcpy(dst, src, r.w * sizeof(*dst));
         } else {
             for (int x = 0; x < r.w; ++x) dst[x] = warm_color(src[x]);
@@ -784,7 +1157,7 @@ static int covers(compositor_t *c, glyph_window_t *w, glyph_rect_t r)
  * reconstruct just the affected rectangle bottom-up. Keep read-only blur
  * halos out of both the next pane's damage and the framebuffer write.
  * Return -1 before drawing if a full-stack rebuild is required. */
-static int repair(compositor_t *c, glyph_window_t *under)
+static int repair(compositor_t *c, glyph_window_t *under, const glyph_rect_t *band)
 {
     glyph_rect_t patch[MAX_WINDOWS] = {0}, changed = {0}, samples = {0};
     int first_sample = c->nwindows, last_change = -1;
@@ -794,7 +1167,8 @@ static int repair(compositor_t *c, glyph_window_t *under)
         glyph_rect_t box = {w->x,w->y,w->surf_w,w->surf_h};
         glyph_rect_t clip = intersect(box,screen(c));
         if (glyph_rect_empty(clip)) continue;
-        glyph_rect_t local = intersect(w->dirty_rect,(glyph_rect_t){0,0,box.w,box.h});
+        glyph_rect_t local = intersect(band && w->has_dirty ? *band : w->dirty_rect,
+                                       (glyph_rect_t){0,0,box.w,box.h});
         if (w->frosted && !c->disable_software_blur && g_glyph_theme.glass != GLYPH_SOLID) {
             glyph_rect_t pane = {w->blur_cache_x,w->blur_cache_y,w->blur_cache_w,w->blur_cache_h};
             if (!w->blur_cache_valid || pane.x != clip.x || pane.y != clip.y ||
@@ -858,6 +1232,18 @@ static int repair(compositor_t *c, glyph_window_t *under)
     return 1;
 }
 
+static void guide_edges(compositor_t *c, glyph_rect_t r, int stroke, int restore)
+{
+    glyph_rect_t edges[] = {
+        {r.x,r.y,r.w,stroke}, {r.x,r.y+r.h-stroke,r.w,stroke},
+        {r.x,r.y,stroke,r.h}, {r.x+r.w-stroke,r.y,stroke,r.h}
+    };
+    for (int i = 0; i < 4; ++i) {
+        if (restore) present(c,edges[i]);
+        else comp_fb_damage(c,edges[i]);
+    }
+}
+
 /* Like the cursor, the frame guide is a presentation layer. The clean
  * scene is already in back: restore four strips and a badge from there,
  * never invalidate a glass pane or repaint the client for an arrow key. */
@@ -867,16 +1253,14 @@ static void present_guide(compositor_t *c)
     int stroke = 2 + scale/2;
     glyph_rect_t r = c->last_outline;
     if (r.w) {
-        present(c,(glyph_rect_t){r.x,r.y,r.w,stroke});
-        present(c,(glyph_rect_t){r.x,r.y+r.h-stroke,r.w,stroke});
-        present(c,(glyph_rect_t){r.x,r.y,stroke,r.h});
-        present(c,(glyph_rect_t){r.x+r.w-stroke,r.y,stroke,r.h});
+        guide_edges(c,r,stroke,1);
         c->last_outline = (glyph_rect_t){0};
     }
     if (c->last_badge.w) present(c,c->last_badge);
     c->last_badge = (glyph_rect_t){0};
     c->preview_dirty = 0;
     surface_t *s = &c->fb;
+    if (c->frame == FRAME_DESKS) return;
     if (!c->frame && !c->resizing) {
         /* On a keyboard or dock switch, briefly underline the new title.
          * Only this thin strip changes, not the window or its backdrop. */
@@ -888,7 +1272,7 @@ static void present_guide(compositor_t *c)
             glyph_rect_t box = {above->x,above->y,above->surf_w,above->surf_h};
             if (above->visible && above->presented && glyph_rect_intersects(box,r)) return;
         }
-        c->last_badge = r;
+        c->last_badge = comp_fb_damage(c,r);
         uint32_t color = glyph_theme_night_light() ? warm_color(THEME_ACCENT) : THEME_ACCENT;
         draw_blend_rect(s,r.x,r.y,r.w,r.h,color,c->focus_glow*230/256);
         return;
@@ -902,6 +1286,7 @@ static void present_guide(compositor_t *c)
         accent = warm_color(accent);
     }
     r = c->last_outline = c->preview;
+    guide_edges(c,r,stroke,0);
     for (int i = 0; i < stroke && 2*i < min(r.w,r.h); ++i)
         draw_rect(s,r.x+i,r.y+i,r.w-2*i,r.h-2*i,i == 0 || i == stroke-1 ? bg : accent);
 
@@ -923,7 +1308,7 @@ static void present_guide(compositor_t *c)
     int x = c->frame ? r.x+(r.w-width)/2 : r.x+r.w-width-18;
     int y = c->frame ? r.y+(r.h-height)/2 : r.y+r.h-height-24;
     glyph_rect_t b = {max(0,min(x,s->w-width)),max(0,min(y,s->h-height)),width,height};
-    c->last_badge = b;
+    c->last_badge = comp_fb_damage(c,b);
     glyph_ui_box(&ui,b,4*scale,bg);
     glyph_ui_outline(&ui,b,4*scale,scale/4,accent);
     if (c->frame) {
@@ -936,17 +1321,28 @@ static void present_guide(compositor_t *c)
 
 static int repaint_stack(compositor_t *c, glyph_window_t *under)
 {
-    int paint[MAX_WINDOWS] = {0};
+    enum paint_area paint[MAX_WINDOWS] = {0};
     collect_damage(c,paint);
     if (!c->ndirty) return 0;
     for (int i = 0; i < c->ndirty; ++i)
         background(c,c->dirty_rects[i]);
+    if (c->dawn_started) {
+        unsigned elapsed = now_ms()-c->dawn_started;
+        if (c->from_greeter) draw_horizon_shade(&c->back,elapsed);
+        else draw_sunrise(&c->back,&c->back,elapsed);
+    }
     for (int i = 0; i < c->nwindows; ++i) {
         glyph_window_t *w = c->windows[i];
-        if (!paint[i]) continue;
+        if (c->motion.image.buf && c->motion.slot == i) {
+            paint_motion(c);
+            if (c->motion.gid == w->gid) continue;
+        }
+        if (paint[i] == SKIP) continue;
+        int clipped = paint[i] == CLIPPED;
         paint_window(c,w,under == w ? comp_control_at(w,c->cursor_x,c->cursor_y) : CONTROL_NONE,
-                     screen(c),0);
+                     clipped ? c->dirty_rects[0] : screen(c),clipped);
     }
+    if (c->motion.image.buf && c->motion.slot >= c->nwindows) paint_motion(c);
     overlays(c);
     for (int i = 0; i < c->ndirty; ++i)
         present(c,c->dirty_rects[i]);
@@ -954,8 +1350,35 @@ static int repaint_stack(compositor_t *c, glyph_window_t *under)
     return 1;
 }
 
+/* Never depend on a borrowed window pointer or keep a hint across two
+ * DAMAGE notifications. Competing changes take the usual union path. */
+glyph_rect_t comp_snapshot(compositor_t *c, glyph_window_t *w, const uint32_t *shared)
+{
+    c->band_gid = 0;
+    if (w->has_dirty) return client_snapshot(w,shared);
+    glyph_rect_t r = snapshot_bands(w,shared,c->bands);
+    if (c->bands[0].h) c->band_gid = w->gid;
+    return r;
+}
+
+static int repair_bands(compositor_t *c, glyph_window_t *under, glyph_window_t *w)
+{
+    if (!w || !c->band_gid || c->band_gid != w->gid) return repair(c,under,NULL);
+    glyph_rect_t whole = w->dirty_rect, both = glyph_rect_union(c->bands[0],c->bands[1]);
+    /* Chrome/focus damage since the snapshot expands the union. */
+    if (whole.x != both.x || whole.y != both.y || whole.w != both.w || whole.h != both.h)
+        return repair(c,under,NULL);
+    /* Never change w->dirty_rect: if either band needs a full rebuild,
+     * repaint_stack still sees all the damage. */
+    int a = repair(c,under,&c->bands[0]);
+    if (a < 0) return -1;
+    int b = repair(c,under,&c->bands[1]);
+    return b < 0 ? -1 : (a || b);
+}
+
 int comp_composite(compositor_t *c)
 {
+    glyph_window_t *single = NULL;
     int dirty = 0, moving = 0;
     for (int i = 0; i < c->nwindows; ++i) {
         glyph_window_t *w = c->windows[i];
@@ -967,7 +1390,17 @@ int comp_composite(compositor_t *c)
          * the dirty rect before we decide what actually needs painting. */
         if (w->on_render && !w->blit_src) w->on_render(w);
         if (glyph_rect_empty(w->dirty_rect)) w->has_dirty = 0;
-        dirty |= w->has_dirty;
+        if (w->has_dirty) {
+            single = dirty ? NULL : w;
+            dirty = 1;
+        }
+    }
+    /* A client update between ticks must include the current animation
+     * layers. Do not request another paint when the scene is idle. */
+    if (dirty || moving || c->ndirty || c->repaint) {
+        if (c->dawn_started) c->full_redraw = 1;
+        if (c->shot_flash || c->desk_ease) c->repaint = 1;
+        if (c->motion.image.buf) damage_motion(c);
     }
     int stable = !moving && !c->ndirty && !c->full_redraw && !c->repaint;
     int painted = 0;
@@ -975,7 +1408,8 @@ int comp_composite(compositor_t *c)
         glyph_window_t *under = comp_window_at(c,c->cursor_x,c->cursor_y);
         painted = -1;
         if (stable && !c->dragging && !c->selecting && c->snap == SNAP_NONE && !c->dnd_active &&
-            !switcher_active() && !screenshot_active()) painted = repair(c,under);
+            !switcher_active() && !studio_active() && !c->level_visible && c->frame != FRAME_DESKS)
+            painted = repair_bands(c,under,single);
         if (painted < 0) painted = repaint_stack(c,under);
         for (int i = 0; i < c->nwindows; ++i) {
             glyph_window_t *w = c->windows[i];
@@ -984,9 +1418,26 @@ int comp_composite(compositor_t *c)
             w->dirty_rect = (glyph_rect_t){0};
         }
     }
+    c->band_gid = 0;
+    /* The thumbnail is opaque display content. Keep it out of the clean
+     * scene, including glass samples and the sparse client repair path. */
+    if (c->last_thumb.w && !c->shot_thumb.buf) {
+        present(c,c->last_thumb);
+        c->last_thumb = (glyph_rect_t){0};
+        painted = 1;
+    }
     if (c->preview_dirty || (painted && (c->last_outline.w || c->last_badge.w))) {
         present_guide(c);
-        return 1;
+        painted = 1;
+    }
+    if (painted && c->shot_thumb.buf) {
+        surface_t *t = &c->shot_thumb;
+        int x = c->fb.w-t->w-18, y = 18;
+        glyph_rect_t r = {x-4,y-4,t->w+8,t->h+8};
+        draw_fill_rect(&c->fb,r.x,r.y,r.w,r.h,0x00101010);
+        draw_rect(&c->fb,r.x,r.y,r.w,r.h,0x00ffffff);
+        draw_blit(&c->fb,x,y,t->buf,t->w,t->h);
+        c->last_thumb = comp_fb_damage(c,r);
     }
     return painted;
 }

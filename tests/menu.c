@@ -62,6 +62,7 @@ int main(void)
     glyph_menu_reset(&menu, editor.id);
     int col = glyph_menu_add_col(&menu, "File");
     glyph_menu_add_item(&menu, col, "Save", 42);
+    glyph_menu_add_item(&menu, col, "Go to Line", LUMEN_CTRL_SHIFT('G'));
     lumen_window_set_menu(&editor, &menu);
     lumen_msg_hdr_t hdr;
     assert(!lumen_read_full(server, &hdr, sizeof(hdr)));
@@ -80,8 +81,11 @@ int main(void)
     assert(!menu_matches(&last, 21, 22, selection.command));
     assert(!menu_matches(&last, 20, 20, selection.command));
     assert(!menu_matches(&last, 21, 21, 99));
+    assert(menu_matches(&last, 21, 21, LUMEN_CTRL_SHIFT(7)));
+    assert(!menu_matches(&last, 21, 22, LUMEN_CTRL_SHIFT('G')));
+    assert(!menu_matches(&last, 21, 21, LUMEN_CTRL_SHIFT('F')));
     glyph_menu_add_sep(&last, 0);
-    assert(!menu_matches(&last, 21, 21, last.cols[0].items[1].command));
+    assert(!menu_matches(&last, 21, 21, last.cols[0].items[2].command));
     assert(!menu_invoke(server, menu.window_id, selection.command));
     assert(lumen_wait_event(client, &ev, 500) == 1);
     assert(ev.type == LUMEN_EV_MENU_INVOKE && ev.window_id == 1 && ev.menu.command == 42);

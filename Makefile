@@ -14,8 +14,8 @@ GLYPH_VERSION := $(shell cat GLYPH_VERSION)
 
 CFLAGS = -O2 -fno-pie -no-pie -Wl,--build-id=none -Wall \
          -DAEGIS_VERSION=\"$(VERSION)\" -Itoolkit/include
-SRCS = $(addprefix src/, main.c compositor.c scene.c terminal.c about.c \
-       error_viewer.c screenshot.c switcher.c lumen_server.c menu.c)
+SRCS = $(addprefix src/, main.c compositor.c scene.c display.c terminal.c about.c \
+       error_viewer.c screenshot.c pins.c switcher.c finder.c projects.c lumen_server.c menu.c)
 
 all: lumen.hpkg
 
@@ -38,7 +38,7 @@ $(SDK): | toolkit/.ready
 lumen.elf: $(SRCS) $(wildcard src/*.h) VERSION toolkit/.ready $(wildcard toolkit/include/*.h toolkit/lib/*.a)
 	$(MUSL_CC) $(CFLAGS) -o $@ $(SRCS) -Ltoolkit/lib -lcitadel -lglyph
 
-lumen.hpkg: lumen.elf tools/pack.sh tools/pack-wallpaper.py pkg/caps.d/lumen assets/LoricaOS.png assets/wallpaper.raw assets/logo.raw \
+lumen.hpkg: lumen.elf tools/pack.sh tools/pack-wallpaper.py pkg/caps.d/lumen assets/LoricaOS.png assets/wallpaper.raw assets/logo.raw assets/logo.png \
             assets/afterglow.png assets/dawn.png assets/LoricaSans-Regular.ttf assets/LoricaMono-Regular.ttf
 	sh tools/pack.sh
 
@@ -46,6 +46,8 @@ lumen.hpkg: lumen.elf tools/pack.sh tools/pack-wallpaper.py pkg/caps.d/lumen ass
 GLYPH_SRC ?= ../glyph
 HOSTCC ?= cc
 TEST_CFLAGS ?= -O2 -Wall -Wextra
+STUDIO_LDFLAGS ?= $(if $(filter Darwin,$(shell uname -s)),-Wl$(comma)-dead_strip,-Wl$(comma)--gc-sections)
+comma := ,
 .PHONY: test
 test:
 	@test -f "$(GLYPH_SRC)/lib/glyph/window.c" || { echo "Set GLYPH_SRC to a glyph v$(GLYPH_VERSION) checkout"; exit 1; }
@@ -53,13 +55,28 @@ test:
 	g="$(GLYPH_SRC)/lib/glyph"; \
 	python3 tools/pack-wallpaper.py assets/wallpaper.raw "$$t/wallpaper.png"; \
 	$(HOSTCC) $(TEST_CFLAGS) -I"$$g" tests/wallpaper.c "$$g"/image_load.c -lm -o "$$t/wallpaper"; \
-	"$$t/wallpaper" assets/wallpaper.raw "$$t/wallpaper.png" assets/afterglow.png assets/dawn.png; \
+	"$$t/wallpaper" assets/wallpaper.raw "$$t/wallpaper.png" assets/afterglow.png assets/dawn.png assets/logo.raw assets/logo.png; \
 	$(HOSTCC) $(TEST_CFLAGS) -Isrc -I"$$g" -I"$(GLYPH_SRC)/lib/citadel" \
-	    tests/desktop.c src/compositor.c src/scene.c src/switcher.c src/about.c \
+	    -DLUMEN_DISPLAY_TEST tests/desktop.c tests/display.c src/display.c "$$g"/glyph_cursor.c \
+	    src/compositor.c src/scene.c src/pins.c src/switcher.c src/about.c \
+	    src/finder.c src/projects.c tests/studio_stubs.c \
 	    src/error_viewer.c "$$g"/launch.c \
 	    "$$g"/window.c "$$g"/draw.c "$$g"/theme.c "$$g"/font.c \
 	    "$$g"/controls.c "$$g"/layout.c -lm -o "$$t/desktop"; \
+	$(HOSTCC) $(TEST_CFLAGS) -Isrc -I"$$g" -I"$(GLYPH_SRC)/lib/citadel" \
+	    tests/dropdown.c "$$g"/glyph_term.c "$$g"/window.c "$$g"/draw.c \
+	    "$$g"/theme.c "$$g"/font.c "$$g"/controls.c "$$g"/layout.c -lm -o "$$t/dropdown"; \
+	"$$t/dropdown" assets/LoricaSans-Regular.ttf assets/LoricaMono-Regular.ttf; \
+	$(HOSTCC) $(TEST_CFLAGS) -Isrc tests/pacing.c -o "$$t/pacing"; \
+	"$$t/pacing"; \
+	$(HOSTCC) $(TEST_CFLAGS) -I"$$g" tests/power.c -o "$$t/power"; \
+	"$$t/power"; \
 	"$$t/desktop" "$(BENCH_FONT)"; \
+	$(HOSTCC) $(TEST_CFLAGS) -ffunction-sections -fdata-sections $(STUDIO_LDFLAGS) \
+	    -Isrc -I"$$g" -I"$(GLYPH_SRC)/lib/citadel" tests/studio.c src/scene.c \
+	    "$$g"/controls.c "$$g"/draw.c "$$g"/font.c "$$g"/layout.c "$$g"/theme.c \
+	    "$$g"/window.c "$$g"/image_load.c "$$g"/glyph_cursor.c -lm -o "$$t/studio"; \
+	"$$t/studio" assets/LoricaSans-Regular.ttf; \
 	$(HOSTCC) $(TEST_CFLAGS) -Isrc -I"$$g" \
 	    tests/menu.c src/menu.c "$$g"/lumen_client.c -o "$$t/menu"; \
 	"$$t/menu"; \

@@ -1,6 +1,9 @@
 /* Alt+Space: a transient, keyboard-first window switcher and app search.
  * No extra client, socket, or focus change until a result is accepted. */
 #include "switcher.h"
+#include "projects.h"
+#include "studio.h"
+#include <stdlib.h>
 #include "lumen_server.h"
 #include <apps.h>
 #include <controls.h>
@@ -14,21 +17,29 @@
 
 enum { HEADER = 86, ROW = 54, FOOTER = 48, WINDOW_FOOTER = 70, MAX_ROWS = 6 };
 typedef struct {
-    unsigned gid;   /* zero for an application launch */
+    unsigned gid;   /* nonzero for a live window */
+    uint32_t command;
     char label[64];
     const char *id; /* for launches only */
     const char *hint;
 } result_t;
 
+_Static_assert(GLYPH_APPS_MAX + MAX_WINDOWS >= LUMEN_MENU_MAX_COLS * LUMEN_MENU_MAX_ITEMS,
+               "the command view must fit a full application menu");
 static struct {
+    unsigned command_target; /* global window ID, never the per-client ID */
+    lumen_set_menu_t menu;
+    int pin_failed;
     int active, napps, count, selected, first, rows;
-    int windows, columns, cell_h, armed, hovered;
+    int windows, columns, cell_h, armed, hovered, cycling;
     int width; /* logical screen width; all hit boxes use the same Glyph transform */
     enum session_action confirm;
     glyph_rect_t box;
     char query[48];
     glyph_app_t apps[GLYPH_APPS_MAX];
-    result_t matches[GLYPH_APPS_MAX + MAX_WINDOWS];
+    int projects, nextra, forget;
+    lookup_t extra[LOOKUP_MAX];
+    result_t matches[GLYPH_APPS_MAX + MAX_WINDOWS + LOOKUP_MAX];
 } sw;
 
 int switcher_active(void) { return sw.active; }
@@ -87,18 +98,48 @@ static void confirm(compositor_t *c)
     c->repaint = 1;
 }
 
-/* Search and the live window gallery share ordering, filtering, scrolling
- * and activation. Do not retain pointers into windows between frames. */
-static void rebuild(compositor_t *c, unsigned keep)
+/* Search published menu labels and column names. The copied snapshot
+ * keeps the displayed rows stable until the user accepts or cancels. */
+static void command_rows(void)
 {
-    sw.armed = sw.hovered = 0;
-    sw.count = sw.first = sw.selected = 0;
+    /* "go" should offer Go to Folder before Back from the Go menu.
+     * Preserve menu order for ties and an empty query. */
+    size_t len = strlen(sw.query);
+    for (int rank = 0; rank < (len ? 3 : 1); ++rank) {
+        for (int i = 0; i < sw.menu.col_count; ++i) {
+            const lumen_menu_col_t *col = &sw.menu.cols[i];
+            for (int j = 0; j < col->item_count; ++j) {
+                const lumen_menu_item_t *entry = &col->items[j];
+                if (!*entry->label) continue;
+                int match = !strncasecmp(entry->label,sw.query,len) ? 0 :
+                            glyph_name_matches(entry->label,sw.query) ? 1 :
+                            glyph_name_matches(col->title,sw.query) ? 2 : -1;
+                if (match != rank) continue;
+                result_t *item = &sw.matches[sw.count++];
+                *item = (result_t){ .command = entry->command, .hint = col->title };
+                snprintf(item->label,sizeof(item->label),"%s",entry->label);
+            }
+        }
+    }
+}
+
+static int commands_current(compositor_t *c)
+{
+    const lumen_set_menu_t *menu = lumen_focused_menu(c);
+    return menu && c->focused->gid == sw.command_target &&
+           !memcmp(menu,&sw.menu,sizeof(sw.menu));
+}
+
+/* Never retain pointers into windows between frames. */
+static void window_rows(compositor_t *c, unsigned keep)
+{
     /* Minimizing doesn't reorder the stack. Put live windows first even
      * when the last focused window was just sent to the dock. */
     for (int minimized = 0; minimized <= 1; ++minimized) {
         for (int i = c->nwindows - 1; i >= 0; --i) {
             glyph_window_t *w = c->windows[i];
-            if (w->chromeless || !w->presented || w->minimized != minimized ||
+            if (w->chromeless || comp_window_desk(c,w)!=c->desk ||
+                !w->presented || w->minimized != minimized ||
                 (!w->visible && !minimized) || !glyph_name_matches(w->title,sw.query)) continue;
             if (keep && w->gid == keep) sw.selected = sw.count;
             result_t *item = &sw.matches[sw.count++];
@@ -117,6 +158,32 @@ static void rebuild(compositor_t *c, unsigned keep)
         item->hint = "Open";
         memcpy(item->label,a->name,sizeof(item->label));
     }
+    /* Keep Alt+Tab and the preview grid local. A typed search may also
+     * find a document on another desk, after local windows and launches. */
+    if (sw.windows || !sw.query[0]) return;
+    for (int i=c->nwindows-1; i>=0; --i) {
+        glyph_window_t *w=c->windows[i];
+        int desk=comp_window_desk(c,w);
+        if (desk<0 || desk==c->desk || !w->presented ||
+            !glyph_name_matches(w->title,sw.query)) continue;
+        result_t *item=&sw.matches[sw.count++];
+        *item=(result_t){.gid=w->gid,.hint=c->desk_names[desk]};
+        snprintf(item->label,sizeof(item->label),"%s",w->title);
+    }
+}
+
+static void rebuild(compositor_t *c, unsigned keep)
+{
+    sw.armed = sw.hovered = 0;
+    sw.count = sw.first = sw.selected = 0;
+    sw.nextra = sw.forget = 0;
+    if (sw.command_target) command_rows();
+    else if (sw.projects) sw.nextra=projects_list(c,sw.query,sw.extra,LOOKUP_MAX);
+    else {
+        window_rows(c,keep);
+        if (!sw.windows) sw.nextra=finder_results(sw.extra,LOOKUP_MAX);
+    }
+    for (int i=0; i<sw.nextra; ++i) sw.matches[sw.count++]=(result_t){0};
     sw.width = comp_ui_width(c);
     glyph_rect_t area = comp_snap_rect(c,SNAP_TOP);
     int y = (area.y*sw.width + c->fb.w-1)/c->fb.w;
@@ -157,22 +224,69 @@ static void rebuild(compositor_t *c, unsigned keep)
 void switcher_refresh(compositor_t *c)
 {
     if (!sw.active || sw.confirm) return;
-    rebuild(c,sw.count ? sw.matches[sw.selected].gid : 0);
+    if (sw.command_target) {
+        if (!commands_current(c)) switcher_key(c,27);
+        return;
+    }
+    unsigned selected = sw.count ? sw.matches[sw.selected].gid : 0;
+    rebuild(c,selected);
+    /* Never substitute another window when the intended target quits. */
+    if (sw.cycling && (!sw.count || sw.matches[sw.selected].gid != selected))
+        switcher_key(c,27);
 }
 
-static void open_view(compositor_t *c, int windows)
+int switcher_tick(compositor_t *c)
+{
+    if (!finder_busy()) return 0;
+    if (!sw.active || sw.confirm || sw.projects || sw.command_target || sw.windows) {
+        finder_close();
+        return 0;
+    }
+    if (sw.armed) return 0;
+    int selected=sw.selected;
+    if (finder_step()) {
+        rebuild(c,0);
+        if (selected < sw.count) {
+            sw.selected=selected;
+            if (selected>=sw.rows) sw.first=selected-sw.rows+1;
+        }
+    }
+    return finder_busy();
+}
+
+enum view { APP_SEARCH, WINDOW_GRID, COMMANDS, PROJECTS };
+static void open_view(compositor_t *c, enum view view)
 {
     if (sw.confirm || c->confirmed || c->drag_win || c->content_drag_win || c->dnd_active || c->selecting) return;
+    const lumen_set_menu_t *menu = view == COMMANDS ? lumen_focused_menu(c) : NULL;
+    if (view == COMMANDS && !menu) return;
+    /* Switching scopes with the mouse should keep what was already typed.
+     * Never carry over a previous invocation or the name of a project. */
+    int keep_query = sw.active && !sw.command_target && !sw.projects && !sw.windows &&
+                     view == COMMANDS;
     switcher_cancel_quit(c);
     comp_cancel_frame(c);
     sw.active = 1;
-    sw.windows = windows;
-    sw.query[0] = '\0';
-    if (!windows) sw.napps = glyph_apps_scan(sw.apps, GLYPH_APPS_MAX);
+    sw.command_target = menu ? c->focused->gid : 0;
+    if (menu) sw.menu = *menu;
+    c->pin_pressed = sw.pin_failed = 0;
+    sw.cycling = 0;
+    finder_close();
+    sw.projects = view == PROJECTS;
+    sw.windows = view == WINDOW_GRID;
+    if (!keep_query) sw.query[0] = '\0';
+    if (view == APP_SEARCH) sw.napps = glyph_apps_scan(sw.apps, GLYPH_APPS_MAX);
     rebuild(c,0);
 }
 
-void switcher_open(compositor_t *c) { open_view(c,0); }
+void switcher_open(compositor_t *c) { open_view(c,APP_SEARCH); }
+void switcher_projects(compositor_t *c) { open_view(c,PROJECTS); }
+void switcher_commands(compositor_t *c) { open_view(c,COMMANDS); }
+
+static void toggle_view(compositor_t *c)
+{
+    open_view(c,sw.windows || sw.projects || sw.command_target ? APP_SEARCH : WINDOW_GRID);
+}
 
 static void select_row(compositor_t *c, int index)
 {
@@ -194,13 +308,38 @@ void switcher_windows(compositor_t *c)
         select_row(c,sw.selected+1);
         return;
     }
-    open_view(c,1);
+    open_view(c,WINDOW_GRID);
     if (sw.active && sw.count > 1 && c->focused && sw.matches[0].gid == c->focused->gid)
         select_row(c,1);
 }
 
+void switcher_cycle(compositor_t *c, int step)
+{
+    if (sw.confirm) return;
+    if (!step) {
+        if (sw.active && sw.cycling) switcher_key(c,'\r');
+        return;
+    }
+    if (!sw.active) {
+        if (c->focused && c->focused->chromeless) return;
+        open_view(c,WINDOW_GRID);
+        if (!sw.active) return;
+        if (!sw.count) { switcher_key(c,27); return; }
+        sw.cycling = 1;
+        if (!c->focused || sw.matches[0].gid != c->focused->gid) {
+            if (step < 0) select_row(c,sw.count-1);
+            return;
+        }
+    }
+    if (sw.cycling) select_row(c,sw.selected+step);
+}
+
 void switcher_key(compositor_t *c, unsigned char key)
 {
+    if (sw.cycling) {
+        if (key == 27 || key == '\r' || key == '\n') sw.cycling = 0;
+        else if (key != '\t' && (key < 0xf1 || key > SWITCHER_END)) return;
+    }
     sw.armed = 0;
     if (sw.confirm) {
         if (key == 27) { sw.selected = 0; confirm(c); }
@@ -212,7 +351,44 @@ void switcher_key(compositor_t *c, unsigned char key)
         return;
     }
     size_t len = strlen(sw.query);
+    if (key!=4) sw.forget=0;
+    sw.pin_failed = 0;
     switch (key) {
+    case 4: /* Ctrl+D twice, on the same selected project */
+        if (sw.projects && sw.count && sw.extra[sw.selected].action==OPEN_PROJECT) {
+            lookup_t row=sw.extra[sw.selected];
+            if (sw.forget==row.slot+1) {
+                row.action=FORGET_PROJECT;
+                projects_action(c,&row);
+                rebuild(c,0);
+            } else sw.forget=row.slot+1;
+            c->repaint=1;
+        }
+        return;
+    case 19: /* Ctrl+S updates a selected project. */
+        if (sw.projects && sw.count && sw.extra[sw.selected].action==OPEN_PROJECT) {
+            lookup_t row=sw.extra[sw.selected];
+            sw.active=0;
+            c->repaint=1;
+            row.action=SAVE_PROJECT;
+            projects_action(c,&row);
+        }
+        return;
+    case 15: /* Ctrl+O reveals a matching file without opening it. */
+        if (sw.selected>=sw.count-sw.nextra && sw.selected<sw.count &&
+            sw.extra[sw.selected-sw.count+sw.nextra].action==OPEN_FILE) {
+            sw.active=0;
+            finder_close();
+            c->repaint=1;
+            studio_reveal(c,sw.extra[sw.selected-sw.count+sw.nextra].subtitle);
+        }
+        return;
+    case 16: /* Ctrl+P */
+        if (sw.count && sw.matches[sw.selected].id) {
+            sw.pin_failed = !comp_toggle_pin(c,sw.matches[sw.selected].id);
+            c->repaint = 1;
+        }
+        return;
     case 27:
         sw.active = 0;
         c->repaint = 1;
@@ -222,7 +398,33 @@ void switcher_key(compositor_t *c, unsigned char key)
             result_t item = sw.matches[sw.selected];
             sw.active = 0;
             c->repaint = 1;
-            if (item.gid) comp_activate_window(c, item.gid);
+            if (sw.command_target) {
+                if (commands_current(c)) lumen_run_command(c,item.command);
+            } else if (sw.selected >= sw.count-sw.nextra) {
+                lookup_t row=sw.extra[sw.selected-sw.count+sw.nextra];
+                finder_close();
+                const char *args[]={row.subtitle,NULL};
+                switch (row.action) {
+                case OPEN_FILE: {
+                    const char *file[]={"--open",row.subtitle,NULL};
+                    comp_open_args(c,"filemanager",file);
+                    break;
+                }
+                case OPEN_DIR: comp_open_args(c,"filemanager",args); break;
+                case OPEN_SETTING:
+                    args[0]=row.title;
+                    comp_open_args(c,"settings",args);
+                    break;
+                case COPY_RESULT:
+                    c->clipboard=(lumen_clip_t){.kind=LUMEN_CLIP_TEXT};
+                    strcpy(c->clipboard.data,row.title);
+                    studio_clip(c);
+                    dprintf(2,"[FINDER] result=%s\n",row.title);
+                    break;
+                case SHOW_PROJECTS: switcher_projects(c); break;
+                default: projects_action(c,&row); break;
+                }
+            } else if (item.gid) comp_activate_window(c, item.gid);
             else comp_invoke(c, item.id);
         }
         return;
@@ -242,16 +444,28 @@ void switcher_key(compositor_t *c, unsigned char key)
         return;
     case 0xf4: select_row(c, sw.selected-1); return;
     case 0xf3: case '\t': select_row(c, sw.selected+1); return;
-    case 23: open_view(c,!sw.windows); return; /* Ctrl+W */
+    case 23: toggle_view(c); return; /* Ctrl+W */
     case 8: case 127:
-        if (!len) return;
+        if (!len) {
+            if (sw.command_target) switcher_open(c);
+            return;
+        }
         sw.query[len - 1] = '\0';
         break;
     case 21: sw.query[0] = 0; break;
     default:
+        if (key == '>' && !len && !sw.windows && !sw.projects &&
+            !sw.command_target && lumen_focused_menu(c)) {
+            switcher_commands(c);
+            return;
+        }
         if (!isprint(key) || len >= sizeof(sw.query) - 1) return;
         sw.query[len] = key;
         sw.query[len + 1] = '\0';
+    }
+    if (!sw.windows && !sw.command_target && !sw.projects) {
+        finder_start(getenv("HOME"),sw.query);
+        finder_step();
     }
     rebuild(c,0);
 }
@@ -269,6 +483,20 @@ static glyph_rect_t mode_button(void)
     return (glyph_rect_t){sw.box.x+sw.box.w-136,sw.box.y+20,114,42};
 }
 
+static int show_commands(compositor_t *c)
+{
+    return !sw.windows && !sw.projects && !sw.command_target &&
+           sw.box.w >= 500 && lumen_focused_menu(c);
+}
+
+static glyph_rect_t commands_button(void)
+{
+    glyph_rect_t b = mode_button();
+    b.w = 124;
+    b.x -= b.w + 8;
+    return b;
+}
+
 static int inside(compositor_t *c, glyph_rect_t b)
 {
     glyph_ui_t ui = {.surface=&c->back,.width=sw.width};
@@ -279,6 +507,11 @@ static int inside(compositor_t *c, glyph_rect_t b)
 
 void switcher_mouse(compositor_t *c, int pressed, int scroll, int moved)
 {
+    /* A tiny incidental mouse movement must not change the Alt+Tab target. */
+    if (sw.cycling) {
+        if (pressed) switcher_key(c,27);
+        return;
+    }
     int hit = 0;
     glyph_rect_t r = sw.box;
     if (sw.confirm) {
@@ -293,6 +526,8 @@ void switcher_mouse(compositor_t *c, int pressed, int scroll, int moved)
         return;
     } else if (inside(c,mode_button())) {
         hit = -1;
+    } else if (show_commands(c) && inside(c,commands_button())) {
+        hit = -2;
     } else {
         for (int i = sw.first; i < sw.count && i < sw.first+sw.rows*sw.columns; ++i)
             if (inside(c,item_rect(i))) {
@@ -309,7 +544,8 @@ void switcher_mouse(compositor_t *c, int pressed, int scroll, int moved)
         sw.armed = 0;
         c->repaint = 1;
         if (hit != target) return;
-        if (hit < 0) open_view(c,!sw.windows);
+        if (hit == -2) switcher_commands(c);
+        else if (hit == -1) toggle_view(c);
         else {
             sw.selected = hit-1;
             switcher_key(c,'\r');
@@ -350,6 +586,23 @@ static void draw_item(compositor_t *c, glyph_ui_t *ui, int i)
         glyph_ui_box(ui,r,13,selected ? p.tint : p.raised);
     if (selected)
         glyph_ui_outline(ui,r,13,1,p.accent);
+    if (i>=sw.count-sw.nextra) {
+        const lookup_t *row=&sw.extra[i-sw.count+sw.nextra];
+        int icon=row->action==OPEN_SETTING ? GLYPH_DISPLAY :
+                 row->action==OPEN_FILE || row->action==OPEN_DIR ? GLYPH_SEARCH :
+                 row->action==COPY_RESULT ? GLYPH_CHECK : GLYPH_GRID;
+        glyph_ui_symbol(ui,(glyph_rect_t){r.x+18,r.y+14,24,24},icon,p.accent);
+        glyph_ui_heading(ui,(glyph_rect_t){r.x+54,r.y+3,r.w-69,25},18,GLYPH_LEFT,row->title,p.ink);
+        glyph_ui_text(ui,(glyph_rect_t){r.x+54,r.y+26,r.w-69,24},15,GLYPH_LEFT,row->subtitle,p.muted);
+        return;
+    }
+    if (sw.command_target) {
+        glyph_ui_heading(ui,(glyph_rect_t){r.x+18,r.y,r.w-158,r.h},
+                         18,GLYPH_LEFT,item->label,p.ink);
+        glyph_ui_text(ui,(glyph_rect_t){r.x+r.w-134,r.y,116,r.h},
+                      16,GLYPH_RIGHT,item->hint,selected ? p.accent : p.muted);
+        return;
+    }
     if (sw.windows) {
         thumbnail(c,ui,item->gid,glyph_inset4(r,9,9,44,9));
         r.y += r.h-44;
@@ -416,29 +669,66 @@ void switcher_draw(compositor_t *c)
         glyph_ui_button(&ui,2,choice(1),GLYPH_DANGER,0,actions[sw.confirm].button,17,GLYPH_NONE);
         return;
     }
-    ui.focus = 1;
-    glyph_ui_field(&ui,1,(glyph_rect_t){x+18,y+17,w-166,48},0,sw.query,
-                   sw.windows ? "Search open windows" : "Find apps and windows",GLYPH_SEARCH);
-    ui.pressed = sw.armed < 0 ? 2 : 0;
-    ui.hover = sw.hovered < 0 ? 2 : 0;
-    glyph_ui_button(&ui,2,mode_button(),GLYPH_TINTED,0,sw.windows ? "All" : "Windows",
-                    16,sw.windows ? GLYPH_GRID : GLYPH_WINDOW);
+    if (sw.cycling) {
+        glyph_ui_heading(&ui,(glyph_rect_t){x+26,y+18,w-52,50},24,GLYPH_LEFT,
+                         "Switch windows",ui.colors.ink);
+    } else {
+        ui.focus = 1;
+        int commands = show_commands(c);
+        int right = commands ? commands_button().x : mode_button().x;
+        glyph_ui_field(&ui,1,(glyph_rect_t){x+18,y+17,right-x-30,48},0,sw.query,
+                       sw.command_target ? "Search app commands" :
+                       sw.projects ? "Name this desk or find a project" :
+                       commands ? "Apps, files, settings or math" :
+                       sw.windows ? "Search open windows" : "Apps, windows, files, settings or math",GLYPH_SEARCH);
+        ui.pressed = sw.armed < 0 ? 1-sw.armed : 0;
+        ui.hover = sw.hovered < 0 ? 1-sw.hovered : 0;
+        if (commands)
+            glyph_ui_button(&ui,3,commands_button(),GLYPH_TINTED,0,"> Commands",16,GLYPH_NONE);
+        int all = sw.windows || sw.projects || sw.command_target;
+        glyph_ui_button(&ui,2,mode_button(),GLYPH_TINTED,0,all ? "All" : "Windows",
+                        16,all ? GLYPH_GRID : GLYPH_WINDOW);
+    }
     if (!sw.count)
         glyph_ui_text(&ui,(glyph_rect_t){x+20,y+HEADER,w-40,sw.cell_h},18,GLYPH_CENTER,
+                      sw.command_target ? "No matching commands" :
                       sw.windows ? (*sw.query ? "No matching windows" : "No open windows") :
-                      "No matching apps or windows",ui.colors.muted);
+                      sw.projects ? "No space for a new name" :
+                      finder_busy() ? "Searching…" : "No matching results",ui.colors.muted);
     for (int i = sw.first; i < sw.count && i < sw.first+sw.rows*sw.columns; ++i)
         draw_item(c,&ui,i);
     int footer = r.y + r.h - (sw.windows ? WINDOW_FOOTER : FOOTER);
     char count[48];
     snprintf(count,sizeof(count),"%d of %d %s",sw.count ? sw.selected+1 : 0,sw.count,
+             sw.command_target ? (sw.count == 1 ? "command" : "commands") :
              sw.windows ? (sw.count == 1 ? "window" : "windows") :
              (sw.count == 1 ? "result" : "results"));
     int line = sw.windows ? 32 : FOOTER;
     glyph_ui_text(&ui,(glyph_rect_t){x+24,footer,145,line},15,GLYPH_LEFT,count,ui.colors.muted);
-    glyph_ui_text(&ui,(glyph_rect_t){x+170,footer,w-194,line},15,GLYPH_RIGHT,
-                  "Tab  Next     Ctrl W  View     Enter  Select     Esc  Close",ui.colors.muted);
+    const char *keys = "Tab  Next     Ctrl W  View     Enter  Select     Esc  Close";
+    if (sw.projects) {
+        keys="Enter  Choose     Esc  Close";
+        if (sw.count && sw.extra[sw.selected].action==OPEN_PROJECT)
+            keys=sw.forget==sw.extra[sw.selected].slot+1 ? "Ctrl D again to forget this layout" :
+                 "Enter  Open    Ctrl S  Update    Ctrl D  Forget";
+    }
+    if (sw.selected>=sw.count-sw.nextra && sw.selected<sw.count &&
+        sw.extra[sw.selected-sw.count+sw.nextra].action==OPEN_FILE)
+        keys="Enter  Open     Ctrl O  Show in Files     Esc  Close";
+    if (sw.command_target) keys = "Tab  Next     Enter  Run     Esc  Close";
+    if (sw.cycling) keys = "Shift Tab  Previous     Tab  Next     Esc  Cancel";
+    const char *app = sw.count ? sw.matches[sw.selected].id : NULL;
+    if (app) {
+        int pinned = comp_pin_index(c,app)>=0;
+        if (sw.pin_failed)
+            keys = !pinned && c->npins==MAX_PINS ? "Desktop full. Unpin another app first." :
+                                                  "Could not save desktop shortcuts";
+        else keys = pinned ? "Ctrl P  Unpin from desktop     Enter  Open     Esc  Close" :
+                             "Ctrl P  Pin to desktop     Enter  Open     Esc  Close";
+    }
+    glyph_ui_text(&ui,(glyph_rect_t){x+170,footer,w-194,line},15,GLYPH_RIGHT,keys,ui.colors.muted);
     if (sw.windows)
         glyph_ui_text(&ui,(glyph_rect_t){x+24,footer+line,w-48,26},15,GLYPH_CENTER,
+                      sw.cycling ? "Release Alt to switch" :
                       "On desktop:   Alt G  Move     Alt R  Resize     Alt N / P  Cycle",ui.colors.ink);
 }

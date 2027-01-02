@@ -15,13 +15,32 @@ framebuffer. The top bar and menus are `lumen-shell`; the dock is `citadel-dock`
 
 ![Afterglow development desktop: Welcome in an x86-64 QEMU session](docs/afterglow.jpg)
 
-Press **Alt+Space** or right-click the desktop to search apps and windows.
+Press **Alt+Space** or right-click the desktop to search apps, settings,
+windows and files in your home folder. Type an expression such as
+`12*(4+3)` and press Enter on its result to copy the answer.
+**Alt+B** opens Projects and the opt-in session restore setting.
+**Alt+J** shows four desks. Select one with 1–4, press R to name it,
+M to send the focused window there, or Enter to switch.
+**Alt+4** through **Alt+7** tile corners, **Alt+8** and **Alt+9**
+adjust the split, and **Alt+H** pairs a floating window with a tile.
+**Alt+S** or Print Screen opens the capture toolbar. Use W for a window,
+R for a region, M to mark, Enter to save, or C to save and copy the PNG.
+**Alt+V** opens session clipboard history. Ctrl+P pins an entry.
 Select **Windows** or press **Ctrl+W** inside search to see previews.
 **Alt+backtick** opens that view directly and selects the next window.
 Type to filter, move with the arrows or Tab, use Home or End to jump to
 the first or last result, then press Enter to switch, restore or launch.
 Escape leaves focus where it was. **Alt+N** and **Alt+P** switch directly
 between visible windows in creation order.
+
+**Alt+Tab** holds a recent-window preview on a matching Aegis kernel.
+Keep Alt held and tap Tab again, or Shift+Tab to go back. Release Alt
+to switch, or press Escape to cancel. **Alt+D** shows the desktop.
+Press it again to bring back just the windows hidden by that action.
+
+**Ctrl+Shift+P** opens the focused app's command palette. Type part of
+a menu title or action label, use the arrows or Tab and press Enter.
+Escape cancels. If the window or its menu changes, reopen the palette.
 
 **Alt+G** moves a window and **Alt+R** resizes it. Use the arrows to
 adjust the outline. **Space** toggles one-pixel steps and **Tab** switches
