@@ -16,13 +16,15 @@
 #include "compositor.h"
 #include "lumen_server.h"
 #include "error_viewer.h"
+#include "frame_rx.h"
+#include "key_write.h"
 #include "menu.h"
 #include "switcher.h"
 #include "studio.h"
 #include "projects.h"
 #include "lumen_proto.h"
 #include <panel_theme.h>
-#include <lumen_client.h>   /* lumen_read_full (large SET_MENU body) */
+#include <lumen_client.h>
 
 /* LUMEN_MAX_CLIENTS lives in lumen_server.h (main.c sizes its idle-poll
  * fd array with it). */
@@ -43,6 +45,7 @@ typedef struct {
     int             mixing;     /* opt-in lasts at most this connection */
     unsigned        menu_target; /* desktop gid at the last explicit activation */
     lumen_set_menu_t last_menu;
+    lumen_frame_rx_t rx;
 } lumen_client_t;
 
 struct proxy_window {
@@ -115,12 +118,23 @@ const lumen_work_t *lumen_window_work(glyph_window_t *win)
 static void proxy_on_key(glyph_window_t *win, char key)
 {
     proxy_window_t *pw = win->priv;
-    lumen_msg_hdr_t hdr = { LUMEN_EV_KEY, sizeof(lumen_key_event_t) };
-    lumen_key_event_t ev;
+    lumen_write_key(&pw->client->fd, pw->id, key);
+}
+
+/* ── Focus notification (public — called from compositor) ────────────── */
+void lumen_proxy_notify_focus(glyph_window_t *win, int focused)
+{
+    proxy_window_t *pw = proxy_for_window(win);
+    if (!pw) return;
+    if (!focused && pw->anchor == LUMEN_PANEL_TOP) {
+        pw->navigating = 0;
+        pw->client->menu_target = 0;
+    }
+    lumen_msg_hdr_t hdr = { LUMEN_EV_FOCUS, sizeof(lumen_focus_event_t) };
+    lumen_focus_event_t ev;
     memset(&ev, 0, sizeof(ev));
     ev.window_id = pw->id;
-    ev.keycode   = (uint32_t)(uint8_t)key;
-    ev.pressed   = 1;
+    ev.focused   = (uint8_t)focused;
     write(pw->client->fd, &hdr, sizeof(hdr));
     write(pw->client->fd, &ev,  sizeof(ev));
 }
@@ -248,25 +262,6 @@ void lumen_proxy_send_drop(glyph_window_t *win, int x, int y, uint8_t op,
     dnd_client_xy(pw, x, y, &ev.x, &ev.y);
     ev.op = op;
     snprintf(ev.path, sizeof(ev.path), "%s", path ? path : "");
-    write(pw->client->fd, &hdr, sizeof(hdr));
-    write(pw->client->fd, &ev,  sizeof(ev));
-}
-
-/* ── Focus notification (public — called from compositor) ────────────── */
-
-void lumen_proxy_notify_focus(glyph_window_t *win, int focused)
-{
-    proxy_window_t *pw = proxy_for_window(win);
-    if (!pw) return;
-    if (!focused && pw->anchor == LUMEN_PANEL_TOP) {
-        pw->navigating = 0;
-        pw->client->menu_target = 0;
-    }
-    lumen_msg_hdr_t hdr = { LUMEN_EV_FOCUS, sizeof(lumen_focus_event_t) };
-    lumen_focus_event_t ev;
-    memset(&ev, 0, sizeof(ev));
-    ev.window_id = pw->id;
-    ev.focused   = (uint8_t)focused;
     write(pw->client->fd, &hdr, sizeof(hdr));
     write(pw->client->fd, &ev,  sizeof(ev));
 }
@@ -1063,53 +1058,32 @@ void lumen_media_key(void)
 
 static int lumen_server_read(compositor_t *comp, lumen_client_t *cli)
 {
-    lumen_msg_hdr_t hdr;
-    ssize_t n = read(cli->fd, &hdr, sizeof(hdr));
-    if (n == 0) return -1;
-    if (n < 0)  return (errno == EAGAIN) ? 0 : -1;
-    if (n != (ssize_t)sizeof(hdr)) {
-        /* Short read of the header: a message has genuinely started
-         * arriving (the EAGAIN/0 cases above already covered "nothing
-         * ready"), so finish it rather than silently desyncing the framed
-         * stream against whatever the client sends next — a client sends
-         * the header and body as two separate write()s (see
-         * lumen_window_resize_self and friends in glyph's lumen_client.c),
-         * so a short read here isn't hypothetical. Same reasoning as
-         * lumen_read_full (the client-side equivalent), just resuming from
-         * an already-partial buffer instead of empty. */
-        size_t got = (size_t)n;
-        while (got < sizeof(hdr)) {
-            ssize_t r = read(cli->fd, (char *)&hdr + got, sizeof(hdr) - got);
-            if (r > 0) { got += (size_t)r; continue; }
-            if (r == 0) return -1;
-            if (errno == EINTR || errno == EAGAIN) continue;
-            return -1;
-        }
-    }
+    int got = lumen_frame_receive(cli->fd, &cli->rx);
+    if (got <= 0) return got;
+    lumen_msg_hdr_t hdr = cli->rx.hdr;
+    cli->rx.header_used = 0;
+    cli->rx.body_used = 0;
 
     /* For every fixed-size opcode, require the client-declared hdr.len to
-     * exactly match the kernel-side struct size before reading the body.
-     * Without this the handler reads sizeof(req) regardless of what hdr.len
-     * claimed, so a malformed hdr.len silently desyncs the stream against
-     * the wire framing. Drop the connection on mismatch (safer than guessing).
-     * The default path below still honours hdr.len for forward extensibility. */
+     * exactly match the wire struct size before copying the body. Drop the
+     * connection on mismatch (safer than guessing). */
     switch (hdr.op) {
     case LUMEN_OP_CREATE_WINDOW: {
         if (hdr.len != (uint32_t)sizeof(lumen_create_window_t)) return -1;
         lumen_create_window_t req;
-        if (lumen_read_full(cli->fd, &req, sizeof(req)) != 0) return -1;
+        memcpy(&req, cli->rx.body, sizeof(req));
         return handle_create_window(comp, cli, &req);
     }
     case LUMEN_OP_DAMAGE: {
         if (hdr.len != (uint32_t)sizeof(lumen_damage_t)) return -1;
         lumen_damage_t req;
-        if (lumen_read_full(cli->fd, &req, sizeof(req)) != 0) return -1;
+        memcpy(&req, cli->rx.body, sizeof(req));
         return handle_damage(comp, cli, req.window_id);
     }
     case LUMEN_OP_SET_TITLE: {
         if (hdr.len != (uint32_t)sizeof(lumen_set_title_t)) return -1;
         lumen_set_title_t req;
-        if (lumen_read_full(cli->fd, &req, sizeof(req)) != 0) return -1;
+        memcpy(&req, cli->rx.body, sizeof(req));
         proxy_window_t *pw = find_proxy(cli, req.window_id);
         if (!pw || pw->win->chromeless) return 0;
         req.title[sizeof(req.title) - 1] = 0;
@@ -1122,25 +1096,27 @@ static int lumen_server_read(compositor_t *comp, lumen_client_t *cli)
     case LUMEN_OP_DESTROY_WINDOW: {
         if (hdr.len != (uint32_t)sizeof(lumen_destroy_window_t)) return -1;
         lumen_destroy_window_t req;
-        if (lumen_read_full(cli->fd, &req, sizeof(req)) != 0) return -1;
+        memcpy(&req, cli->rx.body, sizeof(req));
         return handle_destroy_window(comp, cli, req.window_id);
     }
     case LUMEN_OP_CREATE_PANEL: {
         if (hdr.len != (uint32_t)sizeof(lumen_create_panel_t)) return -1;
         lumen_create_panel_t req;
-        if (lumen_read_full(cli->fd, &req, sizeof(req)) != 0) return -1;
+        memcpy(&req, cli->rx.body, sizeof(req));
         return handle_create_panel(comp, cli, &req);
     }
     case LUMEN_OP_MEDIA_MIX: {
         uint32_t active;
-        if (hdr.len != sizeof(active) || lumen_read_full(cli->fd,&active,sizeof(active))) return -1;
+        if (hdr.len != sizeof(active)) return -1;
+        memcpy(&active, cli->rx.body, sizeof(active));
         if (active <= 2 && cli->nwindows && !cli->is_shell && !cli->is_panel)
             cli->mixing = active;
         return 0;
     }
     case LUMEN_OP_MEDIA_VOLUME: {
         uint32_t level;
-        if (hdr.len != sizeof(level) || lumen_read_full(cli->fd,&level,sizeof(level))) return -1;
+        if (hdr.len != sizeof(level)) return -1;
+        memcpy(&level, cli->rx.body, sizeof(level));
         if (!cli->is_shell || level > 100) return 0;
         /* The panel doesn't own the session's config. Merge on release,
          * then let the ordinary theme tick notify clients and redraw. */
@@ -1158,18 +1134,19 @@ static int lumen_server_read(compositor_t *comp, lumen_client_t *cli)
     case LUMEN_OP_INVOKE: {
         if (hdr.len != (uint32_t)sizeof(lumen_invoke_t)) return -1;
         lumen_invoke_t req;
-        if (lumen_read_full(cli->fd, &req, sizeof(req)) != 0) return -1;
+        memcpy(&req, cli->rx.body, sizeof(req));
         return handle_invoke(comp,cli,&req);
     }
     case LUMEN_OP_DRAG_START: {
         if (hdr.len != (uint32_t)sizeof(lumen_drag_start_t)) return -1;
         lumen_drag_start_t req;
-        if (lumen_read_full(cli->fd, &req, sizeof(req)) != 0) return -1;
+        memcpy(&req, cli->rx.body, sizeof(req));
         return handle_drag_start(comp, cli, &req);
     }
     case LUMEN_OP_WORK: {
         lumen_work_t state;
-        if (hdr.len!=sizeof(state) || lumen_read_full(cli->fd,&state,sizeof(state))) return -1;
+        if (hdr.len != sizeof(state)) return -1;
+        memcpy(&state, cli->rx.body, sizeof(state));
         proxy_window_t *pw=find_proxy(cli,state.window_id);
         if (pw && !pw->win->chromeless)
             pw->work=project_valid(&state) ? state : (lumen_work_t){0};
@@ -1177,7 +1154,8 @@ static int lumen_server_read(compositor_t *comp, lumen_client_t *cli)
     }
     case LUMEN_OP_ACTIVITY: {
         lumen_activity_t a;
-        if (hdr.len!=sizeof(a) || lumen_read_full(cli->fd,&a,sizeof(a))) return -1;
+        if (hdr.len != sizeof(a)) return -1;
+        memcpy(&a, cli->rx.body, sizeof(a));
         proxy_window_t *pw=find_proxy(cli,a.window_id);
         if (!pw || pw->win->chromeless || a.path[0]!='/' ||
             !memchr(a.path,0,sizeof(a.path)) ||
@@ -1190,14 +1168,16 @@ static int lumen_server_read(compositor_t *comp, lumen_client_t *cli)
     }
     case LUMEN_OP_REVEAL: {
         uint32_t id;
-        if (hdr.len!=sizeof(id) || lumen_read_full(cli->fd,&id,sizeof(id))) return -1;
+        if (hdr.len != sizeof(id)) return -1;
+        memcpy(&id, cli->rx.body, sizeof(id));
         if (cli->is_shell && id && history[id%ACTIVITY_MAX].id==id)
             studio_reveal(comp,history[id%ACTIVITY_MAX].path);
         return 0;
     }
     case LUMEN_OP_MODIFIED: {
         lumen_modified_t state;
-        if (hdr.len != sizeof(state) || lumen_read_full(cli->fd,&state,sizeof(state))) return -1;
+        if (hdr.len != sizeof(state)) return -1;
+        memcpy(&state, cli->rx.body, sizeof(state));
         proxy_window_t *pw = find_proxy(cli,state.window_id);
         if (!pw || pw->modified == !!state.modified) return 0;
         pw->modified = !!state.modified;
@@ -1206,7 +1186,8 @@ static int lumen_server_read(compositor_t *comp, lumen_client_t *cli)
     }
     case LUMEN_OP_COPY: {
         lumen_clip_t clip;
-        if (hdr.len != sizeof(clip) || lumen_read_full(cli->fd,&clip,sizeof(clip))) return -1;
+        if (hdr.len != sizeof(clip)) return -1;
+        memcpy(&clip, cli->rx.body, sizeof(clip));
         proxy_window_t *pw = find_proxy(cli,clip.window_id);
         if (!pw || comp->focused != pw->win) return 0;
         if (clip.kind > LUMEN_CLIP_BATCH_CUT || !memchr(clip.data,0,sizeof(clip.data))) return -1;
@@ -1217,7 +1198,8 @@ static int lumen_server_read(compositor_t *comp, lumen_client_t *cli)
     }
     case LUMEN_OP_PASTE: {
         uint32_t id;
-        if (hdr.len != sizeof(id) || lumen_read_full(cli->fd,&id,sizeof(id))) return -1;
+        if (hdr.len != sizeof(id)) return -1;
+        memcpy(&id, cli->rx.body, sizeof(id));
         proxy_window_t *pw = find_proxy(cli,id);
         if (!pw || comp->focused != pw->win) return 0;
         lumen_clip_t reply = comp->clipboard;
@@ -1230,18 +1212,18 @@ static int lumen_server_read(compositor_t *comp, lumen_client_t *cli)
     case LUMEN_OP_SET_ADMIN: {
         if (hdr.len != (uint32_t)sizeof(lumen_set_admin_t)) return -1;
         lumen_set_admin_t req;
-        if (lumen_read_full(cli->fd, &req, sizeof(req)) != 0) return -1;
+        memcpy(&req, cli->rx.body, sizeof(req));
         return handle_set_admin(comp, cli, &req);
     }
     case LUMEN_OP_SET_MENU: {
         lumen_set_menu_t req;
-        if (menu_read(cli->fd, hdr.len, &req)) return -1;
+        if (menu_decode(cli->rx.body, hdr.len, &req)) return -1;
         return handle_set_menu(comp, cli, &req);
     }
     case LUMEN_OP_INVOKE_FOCUSED_MENU: {
         if (hdr.len != (uint32_t)sizeof(lumen_invoke_focused_menu_t)) return -1;
         lumen_invoke_focused_menu_t req;
-        if (lumen_read_full(cli->fd, &req, sizeof(req)) != 0) return -1;
+        memcpy(&req, cli->rx.body, sizeof(req));
         proxy_window_t *pw = proxy_for_window(comp->focused);
         if (!cli->shell_peer || !cli->is_shell || !pw ||
             !menu_matches(&cli->last_menu,cli->menu_target,pw->win->gid,req.command))
@@ -1254,31 +1236,23 @@ static int lumen_server_read(compositor_t *comp, lumen_client_t *cli)
     case LUMEN_OP_RESIZE_BUFFER: {
         if (hdr.len != (uint32_t)sizeof(lumen_resize_buffer_t)) return -1;
         lumen_resize_buffer_t req;
-        if (lumen_read_full(cli->fd, &req, sizeof(req)) != 0) return -1;
+        memcpy(&req, cli->rx.body, sizeof(req));
         return handle_resize_buffer(comp, cli, &req);
     }
     case LUMEN_OP_ACTIVATE_WINDOW: {
         if (hdr.len != (uint32_t)sizeof(lumen_activate_window_t)) return -1;
         lumen_activate_window_t req;
-        if (lumen_read_full(cli->fd, &req, sizeof(req)) != 0) return -1;
+        memcpy(&req, cli->rx.body, sizeof(req));
         return handle_activate_window(comp, cli, &req);
     }
     case LUMEN_OP_RESIZE_SELF: {
         if (hdr.len != (uint32_t)sizeof(lumen_resize_self_t)) return -1;
         lumen_resize_self_t req;
-        if (lumen_read_full(cli->fd, &req, sizeof(req)) != 0) return -1;
+        memcpy(&req, cli->rx.body, sizeof(req));
         return handle_resize_self(comp, cli, &req);
     }
     default: {
-        char tmp[256];
-        uint32_t rem = hdr.len;
-        while (rem > 0) {
-            ssize_t r = read(cli->fd, tmp,
-                             rem < (uint32_t)sizeof(tmp)
-                             ? rem : (uint32_t)sizeof(tmp));
-            if (r <= 0) return -1;
-            rem -= (uint32_t)r;
-        }
+        /* The bounded frame body was already consumed. */
         return 0;
     }
     }

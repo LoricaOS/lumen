@@ -8,6 +8,7 @@
 /* Read a SET_MENU body into the current layout. Reject unknown lengths
  * before reading; the caller must then disconnect the sender. */
 int menu_read(int fd, uint32_t length, lumen_set_menu_t *menu);
+int menu_decode(const void *buf, uint32_t length, lumen_set_menu_t *menu);
 
 /* Each shell connection owns its own initially empty last snapshot.
  * NULL or a menu with no columns clears the bar. */

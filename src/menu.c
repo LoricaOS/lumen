@@ -3,13 +3,13 @@
 #include <stdio.h>
 #include <string.h>
 
-int menu_read(int fd, uint32_t length, lumen_set_menu_t *menu)
+int menu_decode(const void *buf, uint32_t length, lumen_set_menu_t *menu)
 {
     if (length != sizeof(*menu)) {
         dprintf(2, "[LUMEN-SRV] unsupported SET_MENU length %u; closing client\n", length);
         return -1;
     }
-    if (lumen_read_full(fd, menu, length)) return -1;
+    memcpy(menu, buf, length);
 
     if (menu->col_count > LUMEN_MENU_MAX_COLS)
         menu->col_count = LUMEN_MENU_MAX_COLS;
@@ -22,6 +22,17 @@ int menu_read(int fd, uint32_t length, lumen_set_menu_t *menu)
             col->items[j].label[LUMEN_MENU_LABEL_LEN - 1] = '\0';
     }
     return 0;
+}
+
+int menu_read(int fd, uint32_t length, lumen_set_menu_t *menu)
+{
+    lumen_set_menu_t raw;
+    if (length != sizeof(raw)) {
+        dprintf(2, "[LUMEN-SRV] unsupported SET_MENU length %u; closing client\n", length);
+        return -1;
+    }
+    if (lumen_read_full(fd, &raw, length)) return -1;
+    return menu_decode(&raw, length, menu);
 }
 
 int menu_publish(int fd, lumen_set_menu_t *last, uint32_t gid,
