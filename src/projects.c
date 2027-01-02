@@ -182,7 +182,7 @@ void projects_reaped(uint64_t attempt)
         if (pending[i].attempt==attempt) pending[i].attempt=0;
 }
 
-void projects_present(compositor_t *c,glyph_window_t *w,uint64_t attempt)
+void projects_present(compositor_t *c,glyph_window_t *w,uint64_t attempt,int placed)
 {
     if (w->chromeless) return;
     const lumen_work_t *work=lumen_window_work(w);
@@ -197,7 +197,9 @@ void projects_present(compositor_t *c,glyph_window_t *w,uint64_t attempt)
         pending[i].attempt=0;
         return;
     }
-    if (!project_valid(work) || !recent[work->kind].w) return;
+    /* A saved desk wins over a launch preference. A remembered position
+     * from the last ordinary window is only a fallback. */
+    if (placed || !project_valid(work) || !recent[work->kind].w) return;
     for (int i=0; i<c->nwindows; ++i) {
         glyph_window_t *other=c->windows[i];
         if (w==other || comp_window_desk(c,other)!=c->desk) continue;

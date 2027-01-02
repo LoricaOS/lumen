@@ -121,7 +121,7 @@ show_viewer(compositor_t *comp)
         s_window->on_close = viewer_close;
         s_window->on_key = viewer_key;
         s_window->glass_pixels = 1;
-        comp_place_window(comp, s_window);
+        comp_place_window(comp, s_window, 0);
         s_comp = comp;
         if (!comp_add_window(comp, s_window)) {
             glyph_window_destroy(s_window);

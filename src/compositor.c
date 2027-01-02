@@ -425,12 +425,27 @@ void comp_adapt_size(compositor_t *c, int *width, int *height)
     *height = ch;
 }
 
-void comp_place_window(compositor_t *c, glyph_window_t *w)
+int comp_place_window(compositor_t *c, glyph_window_t *w, unsigned flags)
 {
     glyph_rect_t area = comp_snap_rect(c, SNAP_TOP);
     int dx = area.w - w->surf_w, dy = area.h - w->surf_h;
     w->x = dx / 2;
     w->y = area.y + (dy > 0 ? dy / 2 : 0);
+    /* Center a floating frame in one half regardless of the desk's tile
+     * ratio. A wide frame hugs its outer edge with up to 8px of inset. */
+    unsigned side = flags & (LUMEN_WIN_FLAG_PREFER_LEFT | LUMEN_WIN_FLAG_PREFER_RIGHT);
+    if (side == LUMEN_WIN_FLAG_PREFER_LEFT || side == LUMEN_WIN_FLAG_PREFER_RIGHT) {
+        int right = side == LUMEN_WIN_FLAG_PREFER_RIGHT;
+        int mid = area.w / 2;
+        int space = (right ? area.w - mid : mid) - w->surf_w;
+        if (space >= 0)
+            w->x = (right ? mid : 0) + space / 2;
+        else {
+            int inset = clamp(dx / 2, 0, 8);
+            w->x = right && dx > 0 ? dx - inset : inset;
+        }
+        return 1;
+    }
     /* Cascade only colliding titlebars. Keep the first window centered. */
     for (int tries = 0; tries < c->nwindows; ++tries) {
         int i;
@@ -443,6 +458,7 @@ void comp_place_window(compositor_t *c, glyph_window_t *w)
         w->x = (w->x + 32) % (dx + 1);
         w->y = area.y + (w->y - area.y + 32) % (dy + 1);
     }
+    return 0;
 }
 
 void comp_snap_window(compositor_t *c, glyph_window_t *w, enum snap_edge edge)

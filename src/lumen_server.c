@@ -55,6 +55,7 @@ struct proxy_window {
     lumen_work_t    work;
     uint32_t        transfer;
     int             modified;
+    int             placed;     /* explicit initial side, before first DAMAGE */
     int             navigating;
     unsigned        nav_focus;   /* focused window at Alt+/; zero for the desktop */
     lumen_set_menu_t menu;      /* shown in the top bar while focused */
@@ -443,7 +444,7 @@ static int handle_create_common(compositor_t *comp, lumen_client_t *cli,
         pw->win->x = 0;
         pw->win->y = 0;
     } else {
-        comp_place_window(comp, pw->win);
+        pw->placed = comp_place_window(comp, pw->win, flags);
     }
 
     comp_add_window(comp, pw->win);
@@ -559,7 +560,7 @@ static int handle_damage(compositor_t *comp, lumen_client_t *cli,
             dprintf(2,"[LUMEN] first frame attempt=%llu gid=%u\n",
                     (unsigned long long)cli->attempt,pw->win->gid);
         comp->windows_changed = 1;
-        projects_present(comp,pw->win,cli->attempt);
+        projects_present(comp,pw->win,cli->attempt,pw->placed);
         if (pw->win->visible && !pw->win->minimized) {
             comp_raise_window(comp, pw->win);
             comp_start_open_anim(pw->win);

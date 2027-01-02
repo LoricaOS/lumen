@@ -136,6 +136,43 @@ static void compare_full(int line)
 }
 #define check_scene() do { assert(comp_composite(&c)); compare_full(__LINE__); } while (0)
 
+static void test_initial_placement(void)
+{
+    const unsigned left = LUMEN_WIN_FLAG_PREFER_LEFT, right = LUMEN_WIN_FLAG_PREFER_RIGHT;
+    compositor_t display = {0};
+    display.fb.w = 1280;
+    display.fb.h = 800;
+    display.split[0] = 1; /* A two-thirds snap does not affect floating windows. */
+    glyph_window_t *a = glyph_window_create("Source",604,580);
+    glyph_window_t *b = glyph_window_create("Preview",560,376);
+    assert(a && b);
+    int prior = requests;
+    assert(!comp_place_window(&display,a,0) && a->x == 337 && a->y == 63);
+    glyph_window_t existing = {.visible=1,.x=a->x,.y=a->y};
+    display.windows[0] = &existing;
+    display.nwindows = 1;
+    /* Ordinary titlebar cascade wraps vertically with just 58px free. */
+    assert(!comp_place_window(&display,a,left | right) && a->x == 369 && a->y == 36);
+    assert(!comp_place_window(&display,a,0) && a->x == 369 && a->y == 36);
+    assert(comp_place_window(&display,a,left | LUMEN_WIN_FLAG_RESIZABLE));
+    assert(comp_place_window(&display,b,right | LUMEN_WIN_FLAG_ADAPTIVE));
+    assert(a->x == 17 && a->y == 63 && b->x == 679 && b->y == 165);
+    assert(a->x + a->surf_w < b->x && !a->restore_cw && !b->restore_cw);
+    assert(existing.x == 337 && existing.y == 63 && display.split[0] == 1 && requests == prior);
+    glyph_window_destroy(a);
+    glyph_window_destroy(b);
+
+    glyph_window_t wide = {.surf_w=642,.surf_h=492};
+    assert(comp_place_window(&display,&wide,left) && wide.x == 8);
+    assert(comp_place_window(&display,&wide,right) && wide.x == 630);
+    display.fb.w = 801;
+    wide.surf_w = 401;
+    assert(comp_place_window(&display,&wide,right) && wide.x == 400);
+    wide.surf_w = 800;
+    assert(comp_place_window(&display,&wide,left) && wide.x == 0);
+    assert(comp_place_window(&display,&wide,right) && wide.x == 1);
+}
+
 static void test_adaptive(void)
 {
     compositor_t display = {0};
@@ -1771,6 +1808,7 @@ int main(int argc, char **argv)
     c.wallpaper = (wallpaper_t){0};
     c.full_redraw = 1; /* adding a window no longer invalidates unrelated paper */
     check_scene();
+    test_initial_placement();
     test_adaptive();
     test_paint();
     test_materials();

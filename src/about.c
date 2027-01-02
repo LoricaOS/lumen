@@ -257,7 +257,7 @@ void about_show(compositor_t *c, int welcome)
     w->on_mouse_up = up;
     w->on_key = key;
     w->glass_pixels = 1;
-    comp_place_window(c, w);
+    comp_place_window(c, w, 0);
     if (welcome && c->fb.w >= 900) w->x = c->fb.w / 9;
     if (!comp_add_window(c, w)) { glyph_window_destroy(w); return; }
     panel.window = w;

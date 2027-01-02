@@ -163,7 +163,8 @@ typedef struct {
 void comp_init(compositor_t *c, uint32_t *fb, uint32_t *backbuf, int w, int h, int pitch);
 int comp_add_window(compositor_t *c, glyph_window_t *win);
 void comp_focus_top(compositor_t *c);
-void comp_place_window(compositor_t *c, glyph_window_t *win);
+/* True if a side preference determined the initial floating position. */
+int comp_place_window(compositor_t *c, glyph_window_t *win, unsigned flags);
 int comp_scale_quarters(int width, int height);
 int comp_ui_width(compositor_t *c);
 void comp_adapt_size(compositor_t *c, int *width, int *height);

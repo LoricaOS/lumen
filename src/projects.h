@@ -13,7 +13,7 @@ void projects_start(compositor_t *);
 int projects_save_session(compositor_t *);
 int projects_list(compositor_t *, const char *, lookup_t *, int);
 void projects_action(compositor_t *, const lookup_t *);
-void projects_present(compositor_t *, glyph_window_t *, uint64_t);
+void projects_present(compositor_t *, glyph_window_t *, uint64_t, int placed);
 void projects_reaped(uint64_t);
 void projects_forget(compositor_t *,glyph_window_t *);
 void projects_new(compositor_t *,const char *folder);
