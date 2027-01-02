@@ -22,6 +22,7 @@ all: lumen.hpkg
 # A header's presence says nothing about the installed wire layout. Check
 # VERSION even when switching back to an older release with older mtimes.
 SDK = toolkit/include/glyph.h toolkit/include/lumen_proto.h toolkit/include/layout.h \
+      toolkit/include/forge_project.h \
       $(addprefix toolkit/lib/,libglyph.a libcitadel.a libaudio.a libauth.a)
 .PHONY: check-toolkit
 toolkit/.ready: check-toolkit

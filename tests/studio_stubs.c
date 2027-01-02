@@ -14,12 +14,21 @@ static glyph_window_t *client;
 static lumen_work_t report;
 static int starts;
 static const char *expected[9];
+static const char *new_root,*new_document;
+static int panes;
 
 void comp_levels_draw(compositor_t *c) { (void)c; }
 uint64_t comp_open_args(compositor_t *c, const char *app, const char **args)
 {
     (void)c;
     if (!client) return 0;
+    if (new_root) {
+        assert(panes<2 && args && args[0] && !args[1]);
+        assert(!strcmp(app,panes?"terminal":new_document?"editor":"filemanager"));
+        assert(!strcmp(args[0],!panes && new_document?new_document:new_root));
+        ++panes;
+        return ++starts;
+    }
     assert(!strcmp(app,"terminal") && args && args[0]);
     int i=0;
     for (; expected[i]; ++i) assert(args[i] && !strcmp(args[i],expected[i]));
@@ -30,6 +39,27 @@ const lumen_work_t *lumen_window_work(glyph_window_t *w)
 { return w==client ? &report : NULL; }
 void studio_clip(compositor_t *c) { (void)c; }
 void studio_reveal(compositor_t *c,const char *path) { (void)c; (void)path; }
+
+static void expect_new(compositor_t *c,const char *folder,const char *root,const char *document)
+{
+    int before=c->desk;
+    new_root=root;
+    new_document=document;
+    panes=0;
+    projects_new(c,folder);
+    assert(panes==2 && c->desk!=before);
+    assert(!strcmp(c->desk_names[c->desk],strrchr(root,'/')+1));
+    projects_reaped(starts-1);
+    projects_reaped(starts);
+    assert(comp_switch_desk(c,before));
+    new_root=new_document=NULL;
+}
+
+static void touch_file(const char *path)
+{
+    FILE *file=fopen(path,"w");
+    assert(file && !fclose(file));
+}
 
 void test_work(compositor_t *c,glyph_window_t *w)
 {
@@ -80,7 +110,12 @@ void test_work(compositor_t *c,glyph_window_t *w)
     projects_action(c,&toggle);
     assert(projects_save_session(c));
     assert(!access(path,F_OK));
+    /* A project marker appearing later must not change a saved shell cwd. */
+    char marker[256];
+    snprintf(marker,sizeof(marker),"%s/Forge.ini",home);
+    touch_file(marker);
     projects_start(c);
+    assert(!unlink(marker));
     assert(starts==1);
     projects_reaped(1);
 
@@ -126,6 +161,29 @@ void test_work(compositor_t *c,glyph_window_t *w)
     assert(c->nwindows==previous);
     assert(!rmdir(path));
     projects_action(c,&toggle);
+
+    char src[256],makefile[256],main_c[256],entry[256],nested[256];
+    snprintf(src,sizeof(src),"%s/src",home);
+    snprintf(makefile,sizeof(makefile),"%s/Makefile",home);
+    snprintf(main_c,sizeof(main_c),"%s/main.c",home);
+    snprintf(entry,sizeof(entry),"%s/src/main.c",home);
+    snprintf(nested,sizeof(nested),"%s/src/Makefile",home);
+    assert(!mkdir(src,0700));
+    touch_file(entry);
+    expect_new(c,src,src,NULL); /* just a folder, even with a C file */
+    touch_file(makefile);
+    expect_new(c,src,home,entry); /* classic Make project */
+    touch_file(nested);
+    expect_new(c,src,src,entry); /* closest Makefile */
+    touch_file(marker);
+    touch_file(main_c);
+    expect_new(c,src,home,main_c); /* explicit Forge project wins */
+    assert(!unlink(main_c) && !unlink(entry));
+    expect_new(c,src,home,makefile);
+    assert(!unlink(makefile));
+    expect_new(c,src,home,marker);
+    assert(!unlink(marker) && !unlink(nested) && !rmdir(src));
+
     snprintf(path,sizeof(path),"%s/.config/aegis",home);
     assert(!rmdir(path)); /* no stranded temporary files */
     snprintf(path,sizeof(path),"%s/.config",home);

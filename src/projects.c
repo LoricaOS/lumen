@@ -4,6 +4,7 @@
 #include "projects.h"
 #include "error_viewer.h"
 #include <apps.h>
+#include <forge_project.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -228,6 +229,19 @@ static int empty_desk(compositor_t *c)
     }
     return -1;
 }
+/* Keep project discovery on the explicit Files action. Restored desks use
+ * their original documents and working directories, even inside a project. */
+static int project_document(const char *root,char *path,size_t size)
+{
+    static const char *const names[]={"main.c","src/main.c","Makefile","Forge.ini"};
+    for (size_t i=0; i<sizeof(names)/sizeof(*names); ++i) {
+        int n=snprintf(path,size,"%s%s%s",root,!strcmp(root,"/")?"":"/",names[i]);
+        struct stat st;
+        if (n>0 && (size_t)n<size && !stat(path,&st) && S_ISREG(st.st_mode)) return 1;
+    }
+    return 0;
+}
+
 void projects_new(compositor_t *c,const char *folder)
 {
     int desk=empty_desk(c);
@@ -235,16 +249,23 @@ void projects_new(compositor_t *c,const char *folder)
         error_viewer_report(c,"Projects","Make an empty desk first.");
         return;
     }
-    const char *name=strrchr(folder,'/');
-    if (name && name[1]) comp_set_desk_name(c,desk,name+1);
     saved_window_t s={.work={.kind=LUMEN_WORK_FILES,.count=1}};
-    strcpy(s.work.paths[0],folder);
+    char root[sizeof(s.work.paths[0])];
+    int project=!forge_project_root(folder,root,sizeof(root));
+    const char *dir=project?root:folder;
+    const char *name=strrchr(dir,'/');
+    if (name && name[1]) comp_set_desk_name(c,desk,name+1);
+    int edit=project && project_document(root,s.work.paths[0],sizeof(s.work.paths[0]));
+    if (edit) s.work.kind=LUMEN_WORK_EDITOR;
+    else strcpy(s.work.paths[0],dir);
     s.frame=comp_snap_rect(c,SNAP_LEFT);
     int ok=start_window(c,&s,desk);
     s.work.kind=LUMEN_WORK_TERM;
+    strcpy(s.work.paths[0],dir);
     s.frame=comp_snap_rect(c,SNAP_RIGHT);
     if (!start_window(c,&s,desk) || !ok)
-        error_viewer_report(c,"Projects","Could not open both Files and Terminal.");
+        error_viewer_report(c,"Projects",edit?"Could not open both Editor and Terminal.":
+                                             "Could not open both Files and Terminal.");
 }
 
 static void restore(compositor_t *c,int slot)
